@@ -1,0 +1,4 @@
+pytest-homeassistant-custom-component==0.13.375
+# Match Core 2026.10.4's Bluetooth manifest for the test harness's global fixtures.
+habluetooth==7.1.2
+bluetooth-auto-recovery==1.6.4

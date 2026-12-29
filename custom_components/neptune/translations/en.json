@@ -1,0 +1,42 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect a Neptune account",
+        "description": "Sign in to discover all internet services on this account. This integration is read-only.",
+        "data": {"username": "Username", "password": "Password"}
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Neptune again",
+        "description": "Enter credentials for the same Neptune account.",
+        "data": {"username": "Username", "password": "Password"}
+      }
+    },
+    "error": {
+      "invalid_auth": "Neptune did not accept the credentials. Check the username and password.",
+      "access_denied": "Neptune denied access or requires an interactive challenge. Resolve it with Neptune before trying again.",
+      "cannot_connect": "Neptune is temporarily unavailable.",
+      "no_services": "No internet services were found for this account.",
+      "unexpected_response": "Neptune did not return verified subscription data."
+    },
+    "abort": {
+      "already_configured": "This Neptune account is already configured.",
+      "already_in_progress": "Setup for this Neptune account is already in progress.",
+      "wrong_account": "These credentials belong to a different Neptune account."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "current_plan": {"name": "Current plan"},
+      "monthly_cost": {"name": "Monthly cost"},
+      "download_speed": {"name": "Subscribed download speed"},
+      "upload_speed": {"name": "Subscribed upload speed"},
+      "pending_plan": {"name": "Pending plan"}
+    },
+    "binary_sensor": {
+      "away_mode": {"name": "Away Mode"},
+      "plan_change_in_progress": {"name": "Plan change in progress"},
+      "provider_plan_change_hold": {"name": "Provider plan-change hold"}
+    }
+  }
+}
