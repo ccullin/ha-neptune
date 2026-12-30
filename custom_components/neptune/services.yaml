@@ -1,0 +1,13 @@
+acknowledge_plan_change_resolved:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            - integration: neptune
+              domain: switch
+    confirmed_with_neptune:
+      required: true
+      selector:
+        boolean:

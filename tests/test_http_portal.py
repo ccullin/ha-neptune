@@ -6,17 +6,18 @@ from http.cookies import SimpleCookie
 from importlib.util import find_spec
 from io import StringIO
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 if find_spec("aiohttp") is None:
     raise unittest.SkipTest("aiohttp not installed (see requirements-live.txt)")
 
 from custom_components.neptune.client import NeptuneClient, plan_data_url
 from custom_components.neptune.discovery import ServiceDiscoveryError
-from custom_components.neptune.exceptions import SessionExpired, SignInRequired
-from custom_components.neptune.http_portal import PortalAuthError, portal_session
+from custom_components.neptune.exceptions import SessionExpired, SignInRequired, SubscriptionMismatch
+from custom_components.neptune.http_portal import PortalAuthError, PortalSession, portal_session
 from tools import local_keychain, neptune_status
 
+from .plan_fixtures import QUALIFY_ROUTE, normal_plan, plan_page, qualified
 from .portal_fixtures import SERVICE, fixture
 
 _IDENTITY = "https://identity.neptune.net.au"
@@ -99,6 +100,8 @@ class FakeHTTP:
         self.calls.append((method, str(url), data, headers, set(self.cookie_jar.filter_cookies(url))))
         assert allow_redirects is False
         reply = self.sequence[len(self.calls) - 1]
+        if isinstance(reply, Exception):
+            raise reply
         self.cookie_jar.update_cookies(reply.cookies, url)
         yield reply
 
@@ -244,6 +247,32 @@ class HTTPPortalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(http.calls), 7)
 
 
+    async def test_qualification_stops_at_denial_challenge_or_login_redirect(self):
+        for response, error in (
+            (Reply(403), PortalAuthError),
+            (Reply(200, {"CF-Mitigated": "challenge"}), PortalAuthError),
+            (Reply(302, {"Location": "/auth/ory/login"}), SignInRequired),
+        ):
+            with self.subTest(error=error):
+                reading = Reply(200, {"Content-Type": "text/x-script"}, body=plan_page())
+                http = FakeHTTP(replies()[:6] + [reading, response])
+                with patch("custom_components.neptune.http_portal.aiohttp.ClientSession", http):
+                    async with portal_session(_EMAIL, _PASSWORD) as portal:
+                        with self.assertRaises(error):
+                            await portal.plan_options(SERVICE)
+                self.assertEqual(len(http.calls), 8)
+                self.assertTrue(http.closed)
+
+    async def test_qualification_never_requests_plans_if_subscription_id_does_not_match(self):
+        http = FakeHTTP(replies()[:6] + [Reply(200, {"Content-Type": "text/x-script"}, body=plan_page())])
+        with patch("custom_components.neptune.http_portal.aiohttp.ClientSession", http):
+            async with portal_session(_EMAIL, _PASSWORD) as portal:
+                with self.assertRaises(SubscriptionMismatch):
+                    await portal.plan_options("different-service")
+        self.assertEqual(len(http.calls), 7)
+        self.assertTrue(http.closed)
+
+
 def discovered_services(*records):
     links = "".join(f'<a href="/portal/internet/{service_id}">{escape(name)}</a>' for service_id, name in records)
     page = f'<main><section aria-labelledby="internet"><h2 id="internet">Internet</h2>{links}</section></main>'
@@ -251,15 +280,23 @@ def discovered_services(*records):
 
 
 class LiveCLITests(unittest.TestCase):
-    def run_live(self, args, *records, read_plan=False):
+    def run_live(self, args, *records, read_plan=False, read_options=False):
         sequence = replies()
-        http = FakeHTTP(sequence[:6] + [discovered_services(*records)] + (sequence[6:] if read_plan else []))
+        plan_data = sequence[6:] if read_plan else []
+        if read_options:
+            plan_data = [
+                Reply(200, {"Content-Type": "text/x-script"}, body=plan_page("away")),
+                Reply(200, {"Content-Type": "text/x-script"}, body=qualified(normal_plan())),
+            ]
+        http = FakeHTTP(sequence[:6] + [discovered_services(*records)] + plan_data)
         credentials = local_keychain.LocalCredentials(_EMAIL, _PASSWORD)
         with (patch.dict("os.environ", {}, clear=True),
               patch.object(local_keychain, "load_cli_credentials", return_value=credentials),
               patch("custom_components.neptune.http_portal.aiohttp.ClientSession", http),
+              patch("custom_components.neptune.http_portal.PortalSession", wraps=PortalSession) as portal_factory,
               redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
             code = neptune_status.main(["--live", *args])
+        self.assertIs(portal_factory.call_args.kwargs["allow_plan_changes"], False)
         output, error = out.getvalue(), err.getvalue()
         for secret in (SERVICE, "second-service", _EMAIL, _PASSWORD, "Holiday House", "fictional-second-csrf"):
             self.assertNotIn(secret, output + error)
@@ -285,6 +322,26 @@ class LiveCLITests(unittest.TestCase):
         self.assertIn("auth-session", http.calls[7][4])
         for line in ("Subscription ID verified: Yes", "Service: Example Home", "Current plan: Away Mode", "Away Mode: On"):
             self.assertIn(line, output.splitlines())
+
+    def test_live_cli_qualifies_only_the_selected_service_without_a_portal_post(self):
+        code, output, error, http = self.run_live(["--service", "Example Home", "--plans"],
+                                                  ("second-service", "Other Home"), (SERVICE, "Example Home"),
+                                                  read_options=True)
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(http.calls[7][:2], ("GET", plan_data_url(SERVICE)))
+        method, url, body, headers, cookies = http.calls[8]
+        parts = urlsplit(url)
+        self.assertEqual((method, parts.path, body), ("GET", f"/portal/internet/{SERVICE}/qualify.data", None))
+        self.assertEqual(parse_qs(parts.query)["_routes"], [QUALIFY_ROUTE])
+        self.assertEqual(headers["Cache-Control"], "no-cache")
+        self.assertIn("auth-session", cookies)
+        for method, url, *_ in http.calls:
+            if urlsplit(url).netloc == "www.neptune.net.au":
+                self.assertEqual(method, "GET")
+        for line in ("NBN-750-50", "AUD $100.00/month", "Provider restriction: no restriction reported", "already active"):
+            self.assertIn(line, output)
+        for private in ("fixture-location", "fixture-box"):
+            self.assertNotIn(private, output + error)
 
     def test_live_cli_rejects_missing_and_ambiguous_names_without_reading_a_plan(self):
         for name, message in (("example home", "No internet service"), ("Example Home", "Multiple internet services")):

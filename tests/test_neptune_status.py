@@ -62,7 +62,8 @@ class FixtureStatusTests(unittest.TestCase):
     def test_cli_rejects_invalid_source_and_service_selection_arguments(self):
         for args in (["--fixture", "../../capture"], ["--fixture", "normal", "--live"], ["--live"],
                      ["--fixture", "normal", "--service", "Example Home"], ["--fixture", "normal", "--list-services"],
-                     ["--live", "--list-services", "--service", "Example Home"], ["--live", "--service", ""]):
+                     ["--live", "--list-services", "--service", "Example Home"], ["--live", "--service", ""],
+                     ["--live", "--list-services", "--plans"], ["--fixture", "normal", "--plans"]):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as caught:
                 neptune_status.main(args)
             self.assertEqual(caught.exception.code, 2)

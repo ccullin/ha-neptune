@@ -1,8 +1,11 @@
 """Neptune integration tests against Home Assistant Core, with no live transport."""
 
+import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
+import voluptuous as vol
 
 pytest.importorskip("pytest_homeassistant_custom_component")
 
@@ -15,23 +18,42 @@ from homeassistant.const import (  # noqa: E402
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
+from homeassistant.core import Context  # noqa: E402
 from homeassistant.data_entry_flow import FlowResultType  # noqa: E402
+from homeassistant.exceptions import HomeAssistantError, Unauthorized  # noqa: E402
 from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
-from custom_components.neptune import account  # noqa: E402
-from custom_components.neptune.const import DOMAIN, NAME, SCAN_INTERVAL  # noqa: E402
+from custom_components.neptune import account, changes  # noqa: E402
+from custom_components.neptune.const import CONF_PREFERRED_PLANS, CONF_SELECTED_SERVICES, DOMAIN, NAME, SCAN_INTERVAL  # noqa: E402
 from custom_components.neptune.discovery import InternetService  # noqa: E402
-from custom_components.neptune.exceptions import SessionExpired  # noqa: E402
+from custom_components.neptune.exceptions import AccessDenied, SessionExpired, SignInRequired  # noqa: E402
 from custom_components.neptune.http_portal import PortalAuthError  # noqa: E402
+from custom_components.neptune.models import AWAY_PLAN_ID  # noqa: E402
+from custom_components.neptune.plan_request import Submission  # noqa: E402
+from custom_components.neptune.plans import parse_plan_context, parse_plan_options  # noqa: E402
 from custom_components.neptune.transport import FixtureTransport  # noqa: E402
-from tests.portal_fixtures import SERVICE, fixture, with_provider_hold  # noqa: E402
+from tests.plan_fixtures import normal_plan, plan_page, qualified  # noqa: E402
+from tests.portal_fixtures import SERVICE, fixture, portal, with_provider_hold  # noqa: E402
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enable_custom_integrations")]
 
 _SECOND = "example-second"
 _ACCOUNT = "00000000-0000-0000-0000-000000000023"
 _CREDS = {CONF_USERNAME: "fictional@example.invalid", CONF_PASSWORD: "fictional-password"}
+
+
+class ProviderSession:
+    def __init__(self, provider, allow_plan_changes):
+        self._provider = provider
+        self.supports_plan_changes = allow_plan_changes
+
+    def __getattr__(self, name):
+        return getattr(self._provider, name)
+
+    async def submit_plan_change(self, request, reserve):
+        assert self.supports_plan_changes
+        return await self._provider.submit_plan_change(request, reserve)
 
 
 class Provider:
@@ -42,17 +64,29 @@ class Provider:
         self.auth_failure = None
         self.read_failure = None
         self.plan_reads = []
+        self.qualification_reads = []
+        self.write_capabilities = []
+        self.context_failure = None
+        self.qualification_failure = None
+        self.on_submit = None
+        self.submissions = []
+        self.offers = {
+            SERVICE: [normal_plan(), normal_plan("NBN-2000-200", down_mbps=2000),
+                      normal_plan("NBN-1000-100", remaining_downstream_bandwidth=0)],
+            _SECOND: [normal_plan("NBN-100-20", down_mbps=100, up_mbps=20)],
+        }
         self.services = (InternetService("Example Home", SERVICE), InternetService("Example Office", _SECOND))
         standard = fixture("normal").replace(SERVICE.encode(), _SECOND.encode())
         self.bodies = {SERVICE: fixture("away"), _SECOND: with_provider_hold(standard, service=None, plan=None)}
 
     @asynccontextmanager
-    async def session(self, username, password):
+    async def session(self, username, password, *, allow_plan_changes):
         self.opened += 1
+        self.write_capabilities.append(allow_plan_changes)
         if self.auth_failure:
             raise self.auth_failure
         try:
-            yield self
+            yield ProviderSession(self, allow_plan_changes)
         finally:
             self.closed += 1
 
@@ -66,6 +100,34 @@ class Provider:
         self.plan_reads.append(service_id)
         return FixtureTransport(self.bodies[service_id])
 
+    async def plan_context(self, service_id):
+        if self.context_failure:
+            raise self.context_failure
+        return parse_plan_context(portal(plan_page(body=self.bodies[service_id])), service_id)
+
+    async def qualify_context(self, context):
+        if self.qualification_failure:
+            raise self.qualification_failure
+        service_id = context.subscription.service_id
+        self.qualification_reads.append(service_id)
+        return parse_plan_options(portal(qualified(*self.offers[service_id])), context)
+
+    async def plan_options(self, service_id):
+        return await self.qualify_context(await self.plan_context(service_id))
+
+    async def submit_plan_change(self, request, reserve):
+        assert self.on_submit is not None
+        async with reserve(request) as mark_sending:
+            mark_sending()
+            self.submissions.append(request)
+            return await self.on_submit(request)
+
+
+@pytest.fixture
+def hass_config_dir(hass_tmp_config_dir):
+    """Isolate the real plan-change journal in each HA test."""
+    return hass_tmp_config_dir
+
 
 @pytest.fixture
 def provider(monkeypatch):
@@ -74,8 +136,8 @@ def provider(monkeypatch):
     return fake
 
 
-async def setup_entry(hass):
-    entry = MockConfigEntry(domain=DOMAIN, title=NAME, data=_CREDS, unique_id=f"ory:{_ACCOUNT}")
+async def setup_entry(hass, options=None):
+    entry = MockConfigEntry(domain=DOMAIN, title=NAME, data=_CREDS, unique_id=f"ory:{_ACCOUNT}", options=options)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -92,22 +154,49 @@ def entity_id(hass, platform, service_id, key):
     return er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{service_id}_{key}")
 
 
+async def configure(hass, result, *, options=False, **fields):
+    manager = hass.config_entries.options if options else hass.config_entries.flow
+    return await manager.async_configure(result["flow_id"], fields)
+
+
+def schema_field(result, key):
+    return next((field, selector) for field, selector in result["data_schema"].schema.items() if field.schema == key)
+
+
 async def test_config_flow_sets_up_both_devices_and_rejects_duplicate_account(hass, provider):
     result = await user_flow(hass)
+    assert result["step_id"] == "services"
+    result = await configure(hass, result, selected_services=[])
+    assert result["errors"] == {CONF_SELECTED_SERVICES: "select_services"}
+    result = await configure(hass, result, selected_services=[SERVICE, _SECOND])
+    assert result["step_id"] == "preferred_plan"
+    field, selector = schema_field(result, "preferred_plan")
+    assert "suggested_value" not in (field.description or {})
+    assert [offer["value"] for offer in selector.config["options"]] == ["NBN-750-50"]
+    result = await configure(hass, result, preferred_plan="NBN-750-50")
+    field, selector = schema_field(result, "preferred_plan")
+    assert field.description["suggested_value"] == "NBN-500-50"
+    assert [offer["value"] for offer in selector.config["options"]] == ["NBN-500-50", "NBN-100-20"]
+    assert "AUD $90.00/month" in selector.config["options"][0]["label"]
+    result = await configure(hass, result, preferred_plan="NBN-500-50")
     assert result["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     entry = result["result"]
     assert entry.unique_id == f"ory:{_ACCOUNT}"
     assert entry.state is ConfigEntryState.LOADED
-    # Validation closes its own session; the entry owns a separate live session.
-    assert (provider.opened, provider.closed) == (2, 1)
-    assert provider.plan_reads == [SERVICE, _SECOND] * 2
+    # Onboarding stays read-only; only the loaded entry's session enables submission.
+    assert (provider.opened, provider.closed) == (3, 2)
+    assert provider.write_capabilities == [False, False, True]
+    assert entry.options == {CONF_SELECTED_SERVICES: [SERVICE, _SECOND],
+                             CONF_PREFERRED_PLANS: {SERVICE: "NBN-750-50", _SECOND: "NBN-500-50"}}
+    assert provider.qualification_reads == [SERVICE, _SECOND, SERVICE, _SECOND]
+    assert provider.plan_reads == [SERVICE, _SECOND]
     assert entry.runtime_data.update_interval == SCAN_INTERVAL
 
     registry = dr.async_get(hass)
     assert registry.async_get_device_by_identifier((DOMAIN, SERVICE), entry.entry_id).name == "Example Home"
     assert registry.async_get_device_by_identifier((DOMAIN, _SECOND), entry.entry_id).name == "Example Office"
-    assert len(er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)) == 16
+    assert len(er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)) == 18
     assert hass.states.get(entity_id(hass, "sensor", SERVICE, "current_plan")).state == "Away Mode"
     assert hass.states.get(entity_id(hass, "binary_sensor", SERVICE, "away_mode")).state == STATE_ON
     assert hass.states.get(entity_id(hass, "binary_sensor", _SECOND, "away_mode")).state == STATE_OFF
@@ -119,7 +208,15 @@ async def test_config_flow_sets_up_both_devices_and_rejects_duplicate_account(ha
     assert speed.attributes["unit_of_measurement"] == "Mbit/s"
     assert hass.states.get(entity_id(hass, "sensor", SERVICE, "pending_plan")).state == STATE_UNKNOWN
     assert hass.states.get(entity_id(hass, "binary_sensor", _SECOND, "provider_plan_change_hold")).state == STATE_UNKNOWN
-    assert not any(item.domain == "switch" for item in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id))
+    switch = hass.states.get(entity_id(hass, "switch", SERVICE, "away_mode"))
+    assert switch.state == STATE_ON
+    assert switch.attributes["plan_change_reason"] is None
+    assert switch.attributes["plan_change_allowed"]
+    blocked_switch = hass.states.get(entity_id(hass, "switch", _SECOND, "away_mode"))
+    assert blocked_switch.state == STATE_OFF
+    assert not blocked_switch.attributes["plan_change_allowed"]
+    assert blocked_switch.attributes["plan_change_reason"] == "provider_restriction_unknown"
+    assert not provider.submissions
 
     duplicate = await user_flow(hass, _CREDS | {CONF_USERNAME: "alias@example.invalid"})
     assert duplicate["type"] is FlowResultType.ABORT
@@ -127,6 +224,92 @@ async def test_config_flow_sets_up_both_devices_and_rejects_duplicate_account(ha
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert provider.opened == provider.closed
+
+
+async def test_single_service_skips_selection_and_requires_explicit_plan_from_away(hass, provider):
+    provider.services = provider.services[:1]
+    result = await user_flow(hass)
+    assert result["step_id"] == "preferred_plan"
+    field, _ = schema_field(result, "preferred_plan")
+    assert "suggested_value" not in (field.description or {})
+    assert not hass.config_entries.async_entries(DOMAIN)
+    result = await configure(hass, result, preferred_plan="NBN-750-50")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert result["result"].options[CONF_SELECTED_SERVICES] == [SERVICE]
+    assert provider.plan_reads == [SERVICE]
+    assert provider.qualification_reads == [SERVICE, SERVICE]
+
+
+async def test_no_qualified_plan_refuses_setup(hass, provider):
+    provider.services = provider.services[:1]
+    provider.offers[SERVICE] = [normal_plan("NBN-2000-200", down_mbps=2000)]
+    result = await user_flow(hass)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "no_qualified_plans"
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert not provider.plan_reads
+
+
+async def test_options_deselect_and_restore_service_using_stable_registry_ids(hass, provider):
+    entry = await setup_entry(hass)
+    assert entry.version == 2
+    assert entry.options == {}  # Legacy all-services mode; do not infer a plan even for a normal subscription.
+    assert entity_id(hass, "switch", SERVICE, "away_mode") is None
+    device_registry = dr.async_get(hass)
+    away_device = device_registry.async_get_device_by_identifier((DOMAIN, SERVICE), entry.entry_id)
+    away_entity = entity_id(hass, "sensor", SERVICE, "current_plan")
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["step_id"] == "services"
+    result = await configure(hass, result, options=True, selected_services=[_SECOND])
+    result = await configure(hass, result, options=True, preferred_plan="NBN-500-50")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.options == {CONF_SELECTED_SERVICES: [_SECOND], CONF_PREFERRED_PLANS: {_SECOND: "NBN-500-50"}}
+    assert device_registry.async_get_device_by_identifier((DOMAIN, SERVICE), entry.entry_id) is None
+    assert entity_id(hass, "sensor", SERVICE, "current_plan") is None
+    assert entity_id(hass, "switch", SERVICE, "away_mode") is None
+    assert entity_id(hass, "switch", _SECOND, "away_mode") is not None
+    assert hass.states.get(away_entity) is None
+    assert provider.plan_reads == [SERVICE, _SECOND, _SECOND]
+    assert (provider.opened, provider.closed) == (2, 1)  # Options reused the account's runtime session.
+    assert provider.write_capabilities == [False, True]  # The legacy entry stayed read-only until configured.
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await configure(hass, result, options=True, selected_services=[SERVICE, _SECOND])
+    result = await configure(hass, result, options=True, preferred_plan="NBN-750-50")
+    result = await configure(hass, result, options=True, preferred_plan="NBN-500-50")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert device_registry.async_get_device_by_identifier((DOMAIN, SERVICE), entry.entry_id).id == away_device.id
+    assert entity_id(hass, "sensor", SERVICE, "current_plan") == away_entity
+    assert hass.states.get(away_entity).state == "Away Mode"
+    assert entry.options[CONF_PREFERRED_PLANS][SERVICE] == "NBN-750-50"
+
+
+async def test_options_never_substitute_disappeared_preference_or_add_unselected_services(hass, provider):
+    options = {CONF_SELECTED_SERVICES: [_SECOND], CONF_PREFERRED_PLANS: {_SECOND: "NBN-100-20"}}
+    entry = MockConfigEntry(domain=DOMAIN, version=2, title=NAME, data=_CREDS, unique_id=f"ory:{_ACCOUNT}", options=options)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entity_id(hass, "sensor", SERVICE, "current_plan") is None
+    assert provider.plan_reads == [_SECOND]
+    provider.offers[_SECOND] = []  # The active normal plan is still displayable, but the configured target vanished.
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await configure(hass, result, options=True, selected_services=[_SECOND])
+    assert result["step_id"] == "preferred_plan"
+    assert result["errors"] == {"preferred_plan": "plan_unavailable"}
+    field, selector = schema_field(result, "preferred_plan")
+    assert "suggested_value" not in (field.description or {})
+    assert [plan["value"] for plan in selector.config["options"]] == ["NBN-500-50"]
+    assert entry.options == options  # Just opening the options flow changed nothing.
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.options == options
+    assert provider.plan_reads == [_SECOND, _SECOND]
 
 
 @pytest.mark.parametrize(("failure", "error"), [
@@ -247,3 +430,196 @@ async def test_reauth_rejects_a_different_account(hass, provider):
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "wrong_account"
     assert entry.data == _CREDS
+
+
+_CONTROL = {CONF_SELECTED_SERVICES: [SERVICE], CONF_PREFERRED_PLANS: {SERVICE: "TEST-NORMAL"}}
+
+
+async def switch_action(hass, switch, action):
+    await hass.services.async_call("switch", action, {"entity_id": switch}, blocking=True)
+
+
+async def test_switch_never_optimistic_and_confirmed_change_does_not_block_reverse(hass, provider):
+    provider.offers[SERVICE] = [normal_plan("TEST-NORMAL")]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def submit(request):
+        assert request.target == "TEST-NORMAL"
+        assert await hass.async_add_executor_job(Path(hass.config.path(".storage", "neptune.plan_change_journal")).is_file)
+        started.set()
+        await release.wait()
+        provider.bodies[SERVICE] = fixture("custom-normal")
+        return Submission.UNVERIFIED
+
+    provider.on_submit = submit
+    entry = await setup_entry(hass, _CONTROL)
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    assert hass.states.get(switch).attributes["plan_change_allowed"]
+    operation = asyncio.create_task(switch_action(hass, switch, "turn_off"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3)
+        state = hass.states.get(switch)
+        assert state.state == STATE_ON
+        assert state.attributes["plan_change_in_progress"]
+        assert state.attributes["plan_change_reason"] == "local_submission_unconfirmed"
+        with pytest.raises(HomeAssistantError) as error:
+            await switch_action(hass, switch, "turn_off")
+        assert error.value.translation_key == "local_operation_in_progress"
+    finally:
+        release.set()
+        await operation
+    assert len(provider.submissions) == 1
+    assert hass.states.get(switch).state == STATE_OFF
+    assert hass.states.get(entity_id(hass, "binary_sensor", SERVICE, "away_mode")).state == STATE_OFF
+    attrs = hass.states.get(switch).attributes
+    assert attrs["plan_change_allowed"]
+    assert attrs["plan_change_reason"] is None
+    assert attrs["next_change_at"] is None
+    assert not attrs["plan_change_in_progress"]
+
+    async def restore_away(request):
+        assert request.target == AWAY_PLAN_ID
+        provider.bodies[SERVICE] = fixture("away")
+        return Submission.UNVERIFIED
+
+    provider.on_submit = restore_away
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.data.pop("neptune.plan_change_journal")  # Re-read durable storage, not the in-memory journal.
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await switch_action(hass, switch, "turn_on")
+    assert hass.states.get(switch).state == STATE_ON
+    assert len(provider.submissions) == 2
+
+
+async def test_async_pending_keeps_switch_off_then_poll_reconciles_after_reload(hass, provider, monkeypatch):
+    monkeypatch.setattr(changes, "_VERIFY_DELAYS", (0, 0, 0))
+    provider.bodies[SERVICE] = fixture("normal")
+    provider.offers[SERVICE] = [normal_plan("TEST-NORMAL")]
+
+    async def submit(request):
+        assert request.target == AWAY_PLAN_ID
+        provider.bodies[SERVICE] = fixture("pending-away")
+        return Submission.UNVERIFIED
+
+    provider.on_submit = submit
+    entry = await setup_entry(hass, _CONTROL)
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    with pytest.raises(HomeAssistantError) as error:
+        await switch_action(hass, switch, "turn_on")
+    assert error.value.translation_key == "provider_change_pending"
+    pending = hass.states.get(switch)
+    assert pending.state == STATE_OFF
+    assert pending.attributes["plan_change_in_progress"]
+    assert pending.attributes["next_change_at"] is None
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(switch).state == STATE_OFF
+    assert hass.states.get(switch).attributes["plan_change_in_progress"]
+
+    provider.bodies[SERVICE] = fixture("away")
+    await entry.runtime_data.async_refresh()
+    state = hass.states.get(switch)
+    assert state.state == STATE_ON
+    assert not state.attributes["plan_change_in_progress"]
+    assert state.attributes["plan_change_allowed"]
+    assert state.attributes["next_change_at"] is None
+    assert len(provider.submissions) == 1
+
+
+@pytest.mark.parametrize(("failure", "key", "reauth"), [
+    (SignInRequired(), "change_auth_required", True),
+    (AccessDenied(), "change_access_denied", False),
+])
+async def test_switch_auth_failures_stop_and_use_native_ha_handling(hass, provider, failure, key, reauth):
+    provider.offers[SERVICE] = [normal_plan("TEST-NORMAL")]
+    entry = await setup_entry(hass, _CONTROL)
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    provider.context_failure = failure
+    with pytest.raises(HomeAssistantError) as error:
+        await switch_action(hass, switch, "turn_off")
+    await hass.async_block_till_done()
+    assert error.value.translation_key == key
+    assert hass.states.get(switch).state == STATE_UNAVAILABLE
+    flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert any(flow["context"]["source"] == SOURCE_REAUTH for flow in flows) is reauth
+    assert (entry.runtime_data.update_interval is not None) is reauth
+    assert not provider.submissions
+    assert provider.opened == provider.closed == 1
+
+
+async def test_switch_uses_fresh_qualification_after_advisory_becomes_stale(hass, provider):
+    provider.offers[SERVICE] = [normal_plan("TEST-NORMAL")]
+    entry = await setup_entry(hass, _CONTROL)
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    assert hass.states.get(switch).attributes["plan_change_allowed"]
+    provider.offers[SERVICE] = []
+    with pytest.raises(HomeAssistantError) as error:
+        await switch_action(hass, switch, "turn_off")
+    assert error.value.translation_key == "target_not_qualified"
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(switch).attributes["plan_change_reason"] == "target_not_qualified"
+    assert hass.states.get(switch).state == STATE_ON
+    assert not provider.submissions
+
+
+async def test_recovery_clears_only_local_record_and_requires_admin_confirmation(
+    hass, provider, monkeypatch, hass_admin_user, hass_read_only_user,
+):
+    monkeypatch.setattr(changes, "_VERIFY_DELAYS", (0, 0, 0))
+    provider.bodies[SERVICE] = fixture("normal")  # A different normal plan from the preference.
+
+    async def unknown_reply(request):
+        return Submission.UNVERIFIED  # Provider doesn't confirm either outcome.
+
+    provider.on_submit = unknown_reply
+    entry = await setup_entry(hass, _CONTROL)
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    with pytest.raises(HomeAssistantError) as error:
+        await switch_action(hass, switch, "turn_on")
+    assert error.value.translation_key == "local_submission_unconfirmed"
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.data.pop("neptune.plan_change_journal")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(switch).attributes["plan_change_in_progress"]
+    with pytest.raises(HomeAssistantError) as error:
+        await switch_action(hass, switch, "turn_off")
+    assert error.value.translation_key == "local_submission_unconfirmed"
+
+    async def acknowledge(user_id, confirmed=True):
+        await hass.services.async_call(
+            DOMAIN, "acknowledge_plan_change_resolved", {"entity_id": switch, "confirmed_with_neptune": confirmed},
+            blocking=True, context=Context(user_id=user_id),
+        )
+
+    with pytest.raises(vol.Invalid):
+        await acknowledge(hass_admin_user.id, False)
+    with pytest.raises(Unauthorized):
+        await acknowledge(hass_read_only_user.id)
+    with pytest.raises(Unauthorized):
+        await acknowledge(None)
+    assert hass.states.get(switch).attributes["plan_change_in_progress"]
+
+    # Refuse to clear when a fresh read reports pending, even if the dashboard was stale.
+    provider.bodies[SERVICE] = fixture("pending-away")
+    with pytest.raises(HomeAssistantError) as error:
+        await acknowledge(hass_admin_user.id)
+    assert error.value.translation_key == "provider_change_pending"
+    assert hass.states.get(switch).attributes["plan_change_in_progress"]
+
+    # Neptune confirms no request is outstanding. The provider hold still applies to future changes.
+    provider.bodies[SERVICE] = fixture("held-normal")
+    await acknowledge(hass_admin_user.id)
+    assert entry.runtime_data.changes.journal.attempt(SERVICE) is None
+    state = hass.states.get(switch)
+    assert state.state == STATE_OFF
+    assert not state.attributes["plan_change_in_progress"]
+    assert state.attributes["plan_change_reason"] == "provider_plan_hold"
+    with pytest.raises(HomeAssistantError) as error:
+        await switch_action(hass, switch, "turn_on")
+    assert error.value.translation_key == "provider_plan_hold"
+    await switch_action(hass, switch, "turn_off")
+    await switch_action(hass, switch, "turn_off")
+    assert len(provider.submissions) == 1

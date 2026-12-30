@@ -40,9 +40,11 @@ class Auth:
         self.portals = list(portals)
         self.opened = 0
         self.closed = 0
+        self.write_capabilities = []
 
     @asynccontextmanager
-    async def __call__(self, username, password):
+    async def __call__(self, username, password, *, allow_plan_changes):
+        self.write_capabilities.append(allow_plan_changes)
         portal = self.portals[self.opened]
         self.opened += 1
         await asyncio.sleep(0)
@@ -55,10 +57,10 @@ class Auth:
 
 
 class AccountTests(unittest.IsolatedAsyncioTestCase):
-    def runtime(self, *portals):
+    def runtime(self, *portals, allow_plan_changes=False):
         auth = Auth(*portals)
         self.enterContext(patch("custom_components.neptune.account.portal_session", auth))
-        account = NeptuneAccount("test@example.invalid", "fictional", _UNIQUE_ID)
+        account = NeptuneAccount("test@example.invalid", "fictional", _UNIQUE_ID, allow_plan_changes=allow_plan_changes)
         self.addAsyncCleanup(account.close)
         return auth, account
 
@@ -69,6 +71,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await validate_account("test@example.invalid", "fictional"), _UNIQUE_ID)
         self.assertEqual(portal.reads, [SERVICE, _OTHER])
         self.assertEqual((auth.opened, auth.closed), (1, 1))
+        self.assertEqual(auth.write_capabilities, [False])
 
     async def test_setup_rejects_empty_account_and_has_stable_fallback(self):
         empty = Portal()
@@ -86,7 +89,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_concurrent_reads_reuse_one_session_and_replace_only_once_on_expiry(self):
         first, replacement = Portal(), Portal()
-        auth, account = self.runtime(first, replacement)
+        auth, account = self.runtime(first, replacement, allow_plan_changes=True)
         for readings in await asyncio.gather(account.read(), account.read()):
             self.assertTrue(readings[SERVICE].subscription.away_active)
             self.assertFalse(readings[_OTHER].subscription.away_active)
@@ -94,6 +97,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         first.failure = SessionExpired()
         await asyncio.gather(account.read(), account.read())
         self.assertEqual((auth.opened, auth.closed), (2, 1))
+        self.assertEqual(auth.write_capabilities, [True, True])
         self.assertEqual(replacement.reads, [SERVICE, _OTHER] * 2)
         await account.close()
         self.assertEqual(auth.closed, 2)

@@ -9,7 +9,8 @@ from custom_components.neptune.client import NeptuneClient
 from custom_components.neptune.decoder import MAX_BYTES
 from custom_components.neptune.discovery import ServiceDiscoveryError, select_service
 from custom_components.neptune.exceptions import ReadError
-from custom_components.neptune.models import Subscription
+from custom_components.neptune.models import AWAY_PLAN_ID, Subscription
+from custom_components.neptune.plans import ServicePlanOptions
 from custom_components.neptune.transport import FixtureTransport
 from custom_components.neptune.validation import valid_label
 
@@ -38,7 +39,26 @@ def _display_status(sub: Subscription, *, service_name: str | None = None) -> No
     print(f"Provider plan-change hold: {'Unknown' if hold is None else 'Held' if hold else 'Clear'}")
 
 
-def _live_status(service_name: str | None) -> int:
+def _display_plan_options(options: ServicePlanOptions) -> None:
+    print(f"\nProvider restriction: {options.provider_restriction}")
+    print("Provider next change time: not supplied")
+    print("Qualified plans (read checks only; not authorization to change):")
+    offered = options.normal_plans
+    if options.away_plan is None:
+        print(f"- Away Mode [{AWAY_PLAN_ID}]: no provider price quote")
+    else:
+        offered = (options.away_plan, *offered)
+    for plan in offered:
+        name = plan.name or "Plan name not supplied"
+        speeds = "speeds not supplied"
+        if plan.down_mbps is not None and plan.up_mbps is not None:
+            speeds = f"{plan.down_mbps:g}/{plan.up_mbps:g} Mbps"
+        interval = {"monthly": "/month", "daily": "/day", None: " (billing interval not supplied)"}[plan.billing_cycle]
+        price = f"AUD ${plan.cost:.2f}{interval}" if plan.cost is not None else "price not supplied"
+        print(f"- {name} [{plan.plan_id}] — {speeds}, {price}; {options.eligibility_for(plan.plan_id)}")
+
+
+def _live_status(service_name: str | None, *, plans: bool = False) -> int:
     try:
         from custom_components.neptune.http_portal import PortalAuthError, portal_session
     except ImportError:
@@ -47,7 +67,7 @@ def _live_status(service_name: str | None) -> int:
     from . import local_keychain as keychain
 
     async def report_status(identifier: str, password: str) -> None:
-        async with portal_session(identifier, password) as portal:
+        async with portal_session(identifier, password, allow_plan_changes=False) as portal:
             services = await portal.list_services()
             if service_name is None:
                 if services:
@@ -58,9 +78,14 @@ def _live_status(service_name: str | None) -> int:
                     print("No internet services found.")
                 return
             service = select_service(services, service_name)
-            client = NeptuneClient(portal.plan_transport(service.service_id))
-            sub = await client.get_subscription(service.service_id)
-            _display_status(sub, service_name=service.name)
+            if plans:
+                options = await portal.plan_options(service.service_id)
+                _display_status(options.subscription, service_name=service.name)
+                _display_plan_options(options)
+            else:
+                client = NeptuneClient(portal.plan_transport(service.service_id))
+                sub = await client.get_subscription(service.service_id)
+                _display_status(sub, service_name=service.name)
 
     try:
         credentials = keychain.load_cli_credentials()
@@ -76,7 +101,8 @@ def _live_status(service_name: str | None) -> int:
         print(f"Error: service_discovery: {exc}", file=sys.stderr)
         return 1
     except ReadError as exc:
-        print(f"Error: plan_read: {exc.outcome.value}", file=sys.stderr)
+        stage = "plan_options" if plans else "plan_read"
+        print(f"Error: {stage}: {exc.outcome.value}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("Error: cancelled", file=sys.stderr)
@@ -95,7 +121,10 @@ def main(argv: list[str] | None = None) -> int:
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--list-services", action="store_true", help="list live internet service names")
     selection.add_argument("--service", metavar="NAME", help="select a live internet service by its exact name")
+    parser.add_argument("--plans", action="store_true", help="include the selected service's qualified plans and read-only eligibility")
     args = parser.parse_args(argv)
+    if args.plans and not (args.live and args.service is not None):
+        parser.error("--plans requires --live --service NAME")
     if args.live and not (args.list_services or args.service is not None):
         parser.error("--live requires --list-services or --service NAME")
     if not args.live and (args.list_services or args.service is not None):
@@ -103,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.service is not None and not valid_label(args.service):
         parser.error("--service must be a valid display name")
     if args.live:
-        return _live_status(args.service)
+        return _live_status(args.service, plans=args.plans)
     try:
         with (_FIXTURE_DIR / f"{args.fixture}.data").open("rb") as stream:
             body = stream.read(MAX_BYTES + 1)

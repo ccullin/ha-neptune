@@ -3,8 +3,18 @@
     "step": {
       "user": {
         "title": "Connect a Neptune account",
-        "description": "Sign in to discover all internet services on this account. This integration is read-only.",
+        "description": "Sign in to discover the internet services on this account. Signing in does not change subscriptions.",
         "data": {"username": "Username", "password": "Password"}
+      },
+      "services": {
+        "title": "Select internet services",
+        "description": "Choose at least one service to monitor in Home Assistant.",
+        "data": {"selected_services": "Internet services"}
+      },
+      "preferred_plan": {
+        "title": "Preferred normal plan",
+        "description": "Choose a monthly normal plan for {service}. Saving this setting does not change your subscription.",
+        "data": {"preferred_plan": "Plan when Away Mode is off"}
       },
       "reauth_confirm": {
         "title": "Sign in to Neptune again",
@@ -17,15 +27,82 @@
       "access_denied": "Neptune denied access or requires an interactive challenge. Resolve it with Neptune before trying again.",
       "cannot_connect": "Neptune is temporarily unavailable.",
       "no_services": "No internet services were found for this account.",
-      "unexpected_response": "Neptune did not return verified subscription data."
+      "unexpected_response": "Neptune did not return verified subscription data.",
+      "select_services": "Select at least one internet service.",
+      "plan_unavailable": "The preferred normal plan is no longer available. Choose a plan from the current list."
     },
     "abort": {
       "already_configured": "This Neptune account is already configured.",
       "already_in_progress": "Setup for this Neptune account is already in progress.",
-      "wrong_account": "These credentials belong to a different Neptune account."
+      "wrong_account": "These credentials belong to a different Neptune account.",
+      "invalid_auth": "Neptune requires sign-in again.",
+      "access_denied": "Neptune denied access or requires an interactive challenge.",
+      "cannot_connect": "Neptune is temporarily unavailable.",
+      "no_services": "The selected services could not be found. Start setup again to refresh the list.",
+      "unexpected_response": "Neptune did not return verified plan qualification data.",
+      "no_qualified_plans": "No suitable monthly normal plan was found for {service}."
+    }
+  },
+  "options": {
+    "step": {
+      "services": {
+        "title": "Select internet services",
+        "description": "Choose at least one service to monitor. Saving replaces the selection with services currently returned by Neptune.",
+        "data": {"selected_services": "Internet services"}
+      },
+      "preferred_plan": {
+        "title": "Preferred normal plan",
+        "description": "Choose a monthly normal plan for {service}. Saving this setting does not change your subscription.",
+        "data": {"preferred_plan": "Plan when Away Mode is off"}
+      }
+    },
+    "error": {
+      "select_services": "Select at least one internet service.",
+      "plan_unavailable": "The preferred normal plan is no longer available. Choose a plan from the current list."
+    },
+    "abort": {
+      "invalid_auth": "Neptune requires sign-in again.",
+      "access_denied": "Neptune denied access or requires an interactive challenge.",
+      "cannot_connect": "Neptune is temporarily unavailable.",
+      "no_services": "The selected services could not be found. Open options again to refresh the list.",
+      "unexpected_response": "Neptune did not return verified plan qualification data.",
+      "no_qualified_plans": "No suitable monthly normal plan was found for {service}."
+    }
+  },
+  "exceptions": {
+    "data_unavailable": {"message": "Neptune did not return verified subscription and plan data."},
+    "service_not_selected": {"message": "This service is not selected for Away Mode control."},
+    "preferred_plan_not_configured": {"message": "Configure a preferred normal plan before turning Away Mode off."},
+    "target_not_qualified": {"message": "Neptune no longer offers the requested plan for this service."},
+    "provider_change_pending": {"message": "Neptune reports a pending change. Wait for it to complete; do not resubmit."},
+    "provider_plan_hold": {"message": "Neptune is holding plan changes for this service."},
+    "provider_equipment_hold": {"message": "Neptune is holding plan changes because of a connection-box upgrade."},
+    "provider_service_not_ready": {"message": "Neptune reports that this service is pending or cancelled."},
+    "provider_restriction_unknown": {"message": "Neptune's plan-change restrictions could not be verified."},
+    "local_manual_review_required": {"message": "This service or plan requires manual review and cannot be changed in Home Assistant."},
+    "local_normal_form_unverified": {"message": "Home Assistant could not verify the required normal-plan form fields."},
+    "local_operation_in_progress": {"message": "A plan-change operation for this service is already running."},
+    "local_submission_unconfirmed": {"message": "The previous submission has not been confirmed. Do not resubmit. If Neptune confirms it is resolved, use the Acknowledge resolved plan change action."},
+    "local_storage_unavailable": {"message": "Home Assistant could not access the plan-change safety journal."},
+    "live_writes_disabled": {"message": "Live plan changes are disabled in this build."},
+    "provider_rate_limited": {"message": "Neptune rate-limited the submission. The outcome is unconfirmed; do not resubmit."},
+    "change_auth_required": {"message": "Neptune requires sign-in again. Reauthenticate; do not retry an unconfirmed change."},
+    "change_access_denied": {"message": "Neptune denied access or requires an interactive challenge. Resolve it with Neptune before reloading; do not retry an unconfirmed change."}
+  },
+  "services": {
+    "acknowledge_plan_change_resolved": {
+      "name": "Acknowledge resolved plan change",
+      "description": "Clear the unresolved submission for one service after Neptune confirms there is no outstanding change. This action does not submit a plan change.",
+      "fields": {
+        "entity_id": {"name": "Away Mode switch", "description": "The exact service whose submission Neptune has resolved."},
+        "confirmed_with_neptune": {"name": "Confirmed with Neptune", "description": "Confirm only after Neptune has verified that the previous request is settled and no change from it is still outstanding."}
+      }
     }
   },
   "entity": {
+    "switch": {
+      "away_mode": {"name": "Away Mode"}
+    },
     "sensor": {
       "current_plan": {"name": "Current plan"},
       "monthly_cost": {"name": "Monthly cost"},

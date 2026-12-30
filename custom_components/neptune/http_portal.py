@@ -15,9 +15,12 @@ import aiohttp
 from yarl import URL
 
 from .client import plan_data_url
-from .decoder import MAX_BYTES
+from .decoder import MAX_BYTES, TaggedValue, decode
 from .discovery import PORTAL_HOME, PORTAL_ORIGIN, InternetService, parse_internet_services
-from .exceptions import SessionExpired, SignInRequired
+from .exceptions import AccessDenied, DecodeError, SessionExpired, SignInRequired
+from .parser import PLAN_ROUTE
+from .plan_request import PlanChangeRequest, ReservePlanChange, Submission
+from .plans import PlanContext, ServicePlanOptions, parse_plan_context, parse_plan_options
 from .transport import Response, Transport
 from .validation import is_portal_login_redirect
 
@@ -161,11 +164,14 @@ def _flow(reply: Response, flow_id: str, method: str, stage: str) -> _Flow:
 
 
 async def _send(session: aiohttp.ClientSession, method: Literal["GET", "POST"], url: str, stage: str, *,
-                accept: str = "text/html", form: Mapping[str, str] | None = None,
+                accept: str = "text/html", form: Mapping[str, str] | bytes | None = None,
                 body_statuses: tuple[int, ...] = (), limit: int = _MAX_JSON) -> Response:
     headers = {"Accept": accept, "Accept-Encoding": "identity"}
-    if stage in ("service_discovery", "plan_read"):
+    if stage in ("service_discovery", "plan_read", "plan_qualification"):
         headers["Cache-Control"] = "no-cache"
+    elif stage == "plan_change":
+        headers.update({"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                        "Origin": _PORTAL, "Referer": url.removesuffix(".data")})
     try:
         async with session.request(method, URL(url, encoded=True), data=form, headers=headers,
                                    allow_redirects=False) as raw:
@@ -290,9 +296,15 @@ class _PortalTransport:
 class PortalSession:
     """An authenticated account; selecting a service is a separate read operation."""
 
-    def __init__(self, session: aiohttp.ClientSession, account_id: str | None = None) -> None:
+    def __init__(self, session: aiohttp.ClientSession, account_id: str | None = None, *,
+                 allow_plan_changes: bool = False) -> None:
         self._session = session
         self.account_id = account_id
+        self._allow_plan_changes = allow_plan_changes
+
+    @property
+    def supports_plan_changes(self) -> bool:
+        return self._allow_plan_changes
 
     async def list_services(self) -> tuple[InternetService, ...]:
         reply = await _portal_get(self._session, PORTAL_HOME, "service_discovery")
@@ -305,15 +317,83 @@ class PortalSession:
     def plan_transport(self, service_id: str) -> Transport:
         return _PortalTransport(self._session, plan_data_url(service_id))
 
+    async def plan_context(self, service_id: str) -> PlanContext:
+        url = plan_data_url(service_id)
+        response = await self.plan_transport(service_id).request("GET", url, headers={})
+        return parse_plan_context(response, service_id)
+
+    async def qualify_context(self, context: PlanContext) -> ServicePlanOptions:
+        url = plan_data_url(context.subscription.service_id)
+        qualified = await _portal_get(self._session, context.qualification_url(url), "plan_qualification",
+                                      accept="text/x-script", statuses=(200, 202))
+        return parse_plan_options(qualified, context)
+
+    async def plan_options(self, service_id: str) -> ServicePlanOptions:
+        """Qualify plans for one service using a fresh, identity-checked subscription."""
+        return await self.qualify_context(await self.plan_context(service_id))
+
+    async def submit_plan_change(self, request: PlanChangeRequest, reserve: ReservePlanChange) -> Submission:
+        """Send once; recognize access failures but never infer completion from the response."""
+        if not self.supports_plan_changes:
+            raise PortalAuthError("plan_change", "writes_disabled")
+        url, form = request.url, request.encode()
+        async with reserve(request) as mark_sending:
+            if not _has_cookie(self._session, url, "auth-session"):
+                # No send was possible. Exit the reservation before asking for sign-in.
+                raise SignInRequired("The portal session is no longer available for submission.")
+            mark_sending()
+            return await self._post_plan_change(url, form)
+
+    async def _post_plan_change(self, url: str, form: bytes) -> Submission:
+        try:
+            reply = await _send(self._session, "POST", url, "plan_change", accept="text/x-script",
+                                form=form, body_statuses=(200, 202), limit=MAX_BYTES)
+        except PortalAuthError as exc:
+            if exc.result == "interactive_challenge_required" or exc.status == 403:
+                raise AccessDenied() from None
+            if exc.status == 401:
+                raise SignInRequired() from None
+            return Submission.RATE_LIMITED if exc.status == 429 else Submission.UNVERIFIED
+        if (300 <= reply.status < 400 and is_portal_login_redirect(reply.header("Location"))) or not _has_cookie(
+            self._session, url, "auth-session"
+        ):
+            raise SignInRequired()
+        _check_action_auth(reply.body)
+        # No action response has been verified to prove rejection or acceptance.
+        return Submission.UNVERIFIED
+
+
+def _check_action_auth(body: bytes) -> None:
+    """Recognize known Single Fetch auth signals; all other action data is untrusted."""
+    if not body:
+        return
+    try:
+        value = decode(body)
+    except DecodeError:
+        return
+    if isinstance(value, TaggedValue) and value.tag == "SingleFetchRedirect":
+        destination = value.values[0]
+        if isinstance(destination, dict) and is_portal_login_redirect(destination.get("redirect")):
+            raise SignInRequired()
+    route = value.get(PLAN_ROUTE) if isinstance(value, dict) else None
+    error = (route if isinstance(route, dict) else value)
+    if isinstance(error, dict):
+        error = error.get("error")
+    if isinstance(error, TaggedValue) and error.tag == "ErrorResponse":
+        if error.values[1] == 401:
+            raise SignInRequired()
+        if error.values[1] == 403:
+            raise AccessDenied()
+
 
 @asynccontextmanager
-async def portal_session(identifier: str, password: str) -> AsyncIterator[PortalSession]:
-    """Authenticate once without a service ID and keep the scoped jar until exit."""
+async def portal_session(identifier: str, password: str, *, allow_plan_changes: bool = False) -> AsyncIterator[PortalSession]:
+    """Open an authenticated portal session, read-only unless explicitly opted in."""
     jar = aiohttp.CookieJar()
     try:
         async with aiohttp.ClientSession(cookie_jar=jar, trust_env=False, auto_decompress=False,
                                          timeout=aiohttp.ClientTimeout(total=15)) as session:
             account_id = await _sign_in(session, identifier, password)
-            yield PortalSession(session, account_id)
+            yield PortalSession(session, account_id, allow_plan_changes=allow_plan_changes)
     finally:
         jar.clear()
