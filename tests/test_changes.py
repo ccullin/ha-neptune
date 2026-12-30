@@ -92,6 +92,20 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
               patch.object(changes, "_VERIFY_DELAYS", (0, 0, 0))):
             yield controller, http, store
 
+    async def test_poll_qualifies_the_single_subscription_read_without_writing(self):
+        sequence = reads(plan_page())[1:]  # Account polling already discovered this service.
+        with self.scenario(sequence) as (ctrl, http, store):
+            snapshot = await ctrl.account.control_snapshot(SERVICE)
+            self.assertTrue(snapshot.context_verified)
+            options, supported = snapshot.qualified
+            self.assertTrue(supported)
+            self.assertIs(options.subscription, snapshot.subscription)
+            self.assertEqual([call[0] for call in http.calls[6:]], ["GET", "GET"])
+            self.assertEqual(http.calls[6][1], plan_data_url(SERVICE))
+            self.assertIn("/qualify.data?", http.calls[7][1])
+            self.assertFalse(http.posts)
+            self.assertIsNone(store.data)
+
     async def test_away_submission_uses_one_same_origin_form_and_uncached_confirmation(self):
         with self.scenario(reads(plan_page()) + [Reply(200), data(plan_page("away"))]) as (ctrl, http, _):
             await ctrl.change(SERVICE, True)

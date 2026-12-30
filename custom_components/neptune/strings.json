@@ -102,18 +102,6 @@
   "entity": {
     "switch": {
       "away_mode": {"name": "Away Mode"}
-    },
-    "sensor": {
-      "current_plan": {"name": "Current plan"},
-      "monthly_cost": {"name": "Monthly cost"},
-      "download_speed": {"name": "Subscribed download speed"},
-      "upload_speed": {"name": "Subscribed upload speed"},
-      "pending_plan": {"name": "Pending plan"}
-    },
-    "binary_sensor": {
-      "away_mode": {"name": "Away Mode"},
-      "plan_change_in_progress": {"name": "Plan change in progress"},
-      "provider_plan_change_hold": {"name": "Provider plan-change hold"}
     }
   }
 }

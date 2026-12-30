@@ -1,6 +1,7 @@
 {
   "domain": "neptune",
   "name": "Neptune Internet",
+  "after_dependencies": ["frontend", "http"],
   "codeowners": ["@ccullin"],
   "config_flow": true,
   "documentation": "https://github.com/ccullin/ha-neptune",
@@ -8,5 +9,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/ccullin/ha-neptune/issues",
   "requirements": [],
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

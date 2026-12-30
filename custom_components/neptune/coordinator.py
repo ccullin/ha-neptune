@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING
 
@@ -39,7 +40,7 @@ class NeptuneCoordinator(DataUpdateCoordinator[AccountReadings]):
             allow_plan_changes=bool(self.selected_services),
         )
         self._control_options: dict[str, tuple[ServicePlanOptions, bool]] = {}
-        self._control_subscriptions: dict[str, Subscription] = {}
+        self._poll_issues: tuple[str, ...] = ()
         self.changes = AwayModeChanges(self.account, get_change_journal(hass), self.selected_services or frozenset(),
                                        entry.options.get(CONF_PREFERRED_PLANS, {}), self._notify_controls)
 
@@ -48,7 +49,8 @@ class NeptuneCoordinator(DataUpdateCoordinator[AccountReadings]):
             self.async_update_listeners()
 
     def control_subscription(self, service_id: str) -> Subscription | None:
-        return self._control_subscriptions.get(service_id) if self.last_update_success else None
+        reading = self.data.get(service_id) if self.last_update_success else None
+        return reading.subscription if reading is not None else None
 
     def change_eligibility(self, service_id: str) -> Eligibility:
         return self.changes.eligibility(service_id, self.control_subscription(service_id),
@@ -86,37 +88,57 @@ class NeptuneCoordinator(DataUpdateCoordinator[AccountReadings]):
         if not self.changes.stopped:
             await self.async_refresh()
 
-    async def _poll_controls(self, readings: AccountReadings) -> None:
+    async def _read_selected(self, selected: frozenset[str]) -> AccountReadings:
         journal = self.changes.journal
         await journal.load()
+        services = {service.service_id: service for service in await self.account.list_services()}
         options = {}
-        subscriptions = {}
-        for service_id, reading in readings.items():
+        readings = {}
+        issues = ["discovery: selected service missing"] * len(selected - services.keys())
+        for service_id, service in services.items():
+            if service_id not in selected:
+                continue
             attempt = journal.attempt(service_id)
             try:
-                sub, qualified, supported = await self.account.control_snapshot(service_id)
+                snapshot = await self.account.control_snapshot(service_id)
             except (SignInRequired, AccessDenied):
                 raise
-            except ReadError:
-                # The Beta 1 sensors still have the account's ordinary read.
+            except ReadError as exc:
+                issues.append(f"subscription: {exc.outcome.value}")
                 continue
-            subscriptions[service_id] = sub
-            if qualified is not None:
-                options[service_id] = (qualified, supported)
-            readings[service_id] = ServiceReading(reading.service, sub)
-            try:
-                await journal.reconcile(sub, attempt)
-            except ChangeBlocked:
-                # Fail closed for writes; a journal error cannot invalidate a provider read.
-                pass
+            readings[service_id] = ServiceReading(service, snapshot.subscription)
+            if snapshot.qualified is not None:
+                options[service_id] = snapshot.qualified
+            if snapshot.issue is not None:
+                issues.append(snapshot.issue)
+            if snapshot.blocked_by is not None:
+                # Qualification auth failed after a verified subscription read.
+                # Preserve confirmed state, but do not read other services or keep polling.
+                options.clear()
+                self.update_interval = None
+                if issubclass(snapshot.blocked_by, SignInRequired):
+                    self._entry.async_start_reauth(self.hass)
+                break
+            if snapshot.context_verified:
+                try:
+                    await journal.reconcile(snapshot.subscription, attempt)
+                except ChangeBlocked:
+                    issues.append("journal: reconciliation not saved")
+        if journal.failed:
+            issues.append("journal: unavailable")
         self._control_options = options
-        self._control_subscriptions = subscriptions
+        if (current := tuple(sorted(issues))) != self._poll_issues:
+            if current:
+                summary = "; ".join(f"{reason} ({count})" for reason, count in sorted(Counter(current).items()))
+                _LOGGER.warning("Neptune poll partially unavailable: %s", summary)
+            elif self._poll_issues:
+                _LOGGER.info("Neptune service polling recovered")
+            self._poll_issues = current
+        return readings
 
     async def _async_update_data(self) -> AccountReadings:
         try:
-            readings = await self.account.read(self.selected_services)
-            if self.selected_services:
-                await self._poll_controls(readings)
+            readings = await self._read_selected(self.selected_services) if self.selected_services else {}
         except SignInRequired:
             raise ConfigEntryAuthFailed("Neptune requires sign-in again.") from None
         except AccessDenied:

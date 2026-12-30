@@ -18,7 +18,7 @@ from homeassistant.helpers.selector import (
 )
 
 from .account import NeptuneAccount, NoInternetServices, discover_account, validate_account
-from .const import CONF_PREFERRED_PLANS, CONF_SELECTED_SERVICES, DOMAIN, NAME
+from .const import CONF_PREFERRED_PLANS, CONF_SELECTED_SERVICES, DOMAIN, ENTRY_VERSION, NAME
 from .exceptions import AccessDenied, ReadError, ServiceUnavailable, SignInRequired
 
 if TYPE_CHECKING:
@@ -148,7 +148,7 @@ class _PlanSettingsFlow:
 
 
 class NeptuneConfigFlow(_PlanSettingsFlow, ConfigFlow, domain=DOMAIN):
-    VERSION = 2
+    VERSION = ENTRY_VERSION
 
     @staticmethod
     @callback

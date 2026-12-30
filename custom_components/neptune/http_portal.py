@@ -18,9 +18,10 @@ from .client import plan_data_url
 from .decoder import MAX_BYTES, TaggedValue, decode
 from .discovery import PORTAL_HOME, PORTAL_ORIGIN, InternetService, parse_internet_services
 from .exceptions import AccessDenied, DecodeError, SessionExpired, SignInRequired
+from .models import Subscription
 from .parser import PLAN_ROUTE
 from .plan_request import PlanChangeRequest, ReservePlanChange, Submission
-from .plans import PlanContext, ServicePlanOptions, parse_plan_context, parse_plan_options
+from .plans import PlanContext, ServicePlanOptions, parse_plan_context, parse_plan_options, parse_plan_snapshot
 from .transport import Response, Transport
 from .validation import is_portal_login_redirect
 
@@ -317,10 +318,15 @@ class PortalSession:
     def plan_transport(self, service_id: str) -> Transport:
         return _PortalTransport(self._session, plan_data_url(service_id))
 
-    async def plan_context(self, service_id: str) -> PlanContext:
+    async def _plan_response(self, service_id: str) -> Response:
         url = plan_data_url(service_id)
-        response = await self.plan_transport(service_id).request("GET", url, headers={})
-        return parse_plan_context(response, service_id)
+        return await self.plan_transport(service_id).request("GET", url, headers={})
+
+    async def plan_snapshot(self, service_id: str) -> tuple[Subscription, PlanContext | None]:
+        return parse_plan_snapshot(await self._plan_response(service_id), service_id)
+
+    async def plan_context(self, service_id: str) -> PlanContext:
+        return parse_plan_context(await self._plan_response(service_id), service_id)
 
     async def qualify_context(self, context: PlanContext) -> ServicePlanOptions:
         url = plan_data_url(context.subscription.service_id)

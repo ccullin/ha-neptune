@@ -6,7 +6,7 @@ from custom_components.neptune.decoder import Special
 from custom_components.neptune.exceptions import AccessDenied, PortalLoaderError, SubscriptionMismatch, UnexpectedResponse
 from custom_components.neptune.models import AWAY_PLAN_ID
 from custom_components.neptune.plans import (
-    ProviderRestriction, TargetEligibility, parse_plan_context, parse_plan_options,
+    ProviderRestriction, TargetEligibility, parse_plan_context, parse_plan_options, parse_plan_snapshot, provider_hold_date,
 )
 
 from .plan_fixtures import QUALIFY_ROUTE, normal_plan, plan_page, qualified, wire
@@ -36,6 +36,28 @@ class PlanOptionsTests(unittest.TestCase):
             parse_plan_context(portal(plan_page(details={"loc_id": "unexpected?parameter"})), SERVICE)
         with self.assertRaisesRegex(UnexpectedResponse, "disagree about a pending plan"):
             parse_plan_context(portal(plan_page(parent={"pending_plan_id": "paid-target"})), SERVICE)
+
+    def test_current_plan_survives_context_errors_but_not_conflicting_current_plan(self):
+        for response in (plan_page(details={"loc_id": None}), plan_page(parent={"pending_plan_id": AWAY_PLAN_ID})):
+            subscription, context = parse_plan_snapshot(portal(response), SERVICE)
+            self.assertEqual(subscription.current_plan.neptune_id, "NBN-500-50")
+            self.assertIsNone(context)
+            with self.assertRaises(UnexpectedResponse):
+                parse_plan_context(portal(response), SERVICE)
+        with self.assertRaises(UnexpectedResponse):
+            parse_plan_snapshot(portal(plan_page(parent={"plan": {"neptune_id": AWAY_PLAN_ID}})), SERVICE)
+
+    def test_provider_date_only_accepts_verified_wording_and_real_dates(self):
+        for message, expected in (
+            ("You can change your plan again from 31 Dec 2026.", "2026-12-31"),
+            ("You can change your plan again from 1 Jan 2027", "2027-01-01"),
+            ("You can change your plan again from 31 Feb 2026.", None),
+            ("Try again from 31 Dec 2026.", None),
+            ("You can change your plan again from 31 Dec 2026 at 9 am.", None),
+            (None, None),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(provider_hold_date(message), expected)
 
     def test_unrestricted_service_has_a_quote_and_qualified_normal_plans(self):
         options = self.options()

@@ -36,6 +36,7 @@ class Reason(StrEnum):
     REVIEW_REQUIRED = "local_manual_review_required"
     FORM_UNKNOWN = "local_normal_form_unverified"
     BUSY = "local_operation_in_progress"
+    SUBMITTING = "local_submission_in_progress"
     UNCONFIRMED = "local_submission_unconfirmed"
     STORAGE = "local_storage_unavailable"
     DISABLED = "live_writes_disabled"
@@ -194,6 +195,7 @@ class AwayModeChanges:
         self.preferred_plans = preferred_plans
         self._notify = notify
         self._clock = clock
+        self._submitting: dict[str, str | None] = {}
         self.stopped = False
 
     def _target(self, service_id: str, away: bool) -> str | None:
@@ -202,6 +204,11 @@ class AwayModeChanges:
         target = self.preferred_plans.get(service_id)
         return target if valid_id(target) and target not in (AWAY_PLAN_ID, service_id) else None
 
+    def pending_label(self, subscription: Subscription) -> str | None:
+        if (pending := subscription.pending_change) is not None:
+            return pending.plan.label if pending.plan is not None else pending.reported_label
+        return self._submitting.get(subscription.service_id)
+
     def eligibility(self, service_id: str, subscription: Subscription | None,
                     qualified: tuple[ServicePlanOptions, bool] | None) -> Eligibility:
         if qualified is not None and qualified[0].subscription != subscription:
@@ -209,6 +216,8 @@ class AwayModeChanges:
         deadline = qualified[0].provider_next_change_at if qualified is not None else None
         if subscription is not None and subscription.pending_change is not None:
             return Eligibility(Reason.PENDING, True, deadline)
+        if service_id in self._submitting:
+            return Eligibility(Reason.SUBMITTING, True, deadline)
         if self.journal.attempt(service_id) is not None:
             return Eligibility(Reason.UNCONFIRMED, True, deadline)
         if subscription is None:
@@ -256,7 +265,10 @@ class AwayModeChanges:
 
     async def change(self, service_id: str, away: bool) -> None:
         async with self._service_operation(service_id):
-            await self._change(service_id, away)
+            try:
+                await self._change(service_id, away)
+            finally:
+                self._submitting.pop(service_id, None)
 
     async def acknowledge_resolved(self, service_id: str) -> None:
         """Clear only local protection after explicit admin confirmation from Neptune."""
@@ -273,6 +285,7 @@ class AwayModeChanges:
 
     async def _change(self, service_id: str, away: bool) -> None:
         reserved: Attempt | None = None
+        target_label: str | None = None
 
         async def select_target(subscription: Subscription) -> str | None:
             if subscription.pending_change is not None:
@@ -289,9 +302,14 @@ class AwayModeChanges:
             return target
 
         def prepare(options: ServicePlanOptions, target: str, supported: bool) -> PlanChangeRequest:
+            nonlocal target_label
             eligibility = self._eligibility(options, target, supported)
             if eligibility.reason is not None:
                 raise ChangeBlocked(eligibility.reason)
+            offer = options.away_plan if away else next((item for item in options.normal_plans if item.plan_id == target), None)
+            if offer is not None:
+                target_label = offer.name or (f"NBN {offer.down_mbps:g}/{offer.up_mbps:g}"
+                                               if offer.down_mbps is not None and offer.up_mbps is not None else None)
             return (PlanChangeRequest(service_id, target) if away else
                     PlanChangeRequest(service_id, target, options.ntd_version, options.include_esla))
 
@@ -308,6 +326,7 @@ class AwayModeChanges:
 
             try:
                 await self.journal.replace(service_id, None, attempt)
+                self._submitting[service_id] = target_label
                 self._notify()
                 if self.stopped:
                     raise ChangeBlocked(Reason.NOT_SELECTED)

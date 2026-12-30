@@ -1,7 +1,9 @@
 """Service qualification and provider-side plan-change eligibility."""
 
 import math
+import re
 from dataclasses import dataclass, field
+from datetime import date
 from enum import StrEnum
 from urllib.parse import urlencode
 
@@ -13,6 +15,20 @@ from .validation import valid_id, valid_label
 
 _QUALIFY_ROUTE = "routes/portal.internet_.$id.qualify"
 _CYCLES = {"monthly", "daily"}
+_MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+_HOLD_DATE = re.compile(r"You can change your plan again from ([0-9]{1,2}) ([A-Za-z]{3}) ([0-9]{4})\.?")
+
+
+def provider_hold_date(message: str | None) -> str | None:
+    """Extract a calendar date from the verified provider wording, not an instant."""
+    match = _HOLD_DATE.fullmatch(message.strip()) if message else None
+    if match is None:
+        return None
+    day, month, year = match.groups()
+    try:
+        return date(int(year), _MONTHS.index(month) + 1, int(day)).isoformat()
+    except ValueError:
+        return None
 
 
 class ProviderRestriction(StrEnum):
@@ -166,13 +182,26 @@ def _away_offer(quote: object, subscription: Subscription) -> PlanOffer | None:
 
 
 def parse_plan_context(response: Response, service_id: str) -> PlanContext:
-    """Verify subscription identity before using its qualification parameters."""
+    """Require a complete, consistent context for preflight and reconciliation."""
+    root = _response_root(response)
+    return _plan_context(root, _subscription(root, service_id))
+
+
+def parse_plan_snapshot(response: Response, service_id: str) -> tuple[Subscription, PlanContext | None]:
+    """Derive confirmed state and optional control context from one response."""
     root = _response_root(response)
     sub = _subscription(root, service_id)
-    _, service, fields = _fields(root, service_id)
+    try:
+        return sub, _plan_context(root, sub)
+    except UnexpectedResponse:
+        # A known current plan remains displayable. This result cannot authorize
+        # writes or reconcile a reservation without the stricter context.
+        return sub, None
+
+
+def _plan_context(root: object, sub: Subscription) -> PlanContext:
+    _, service, fields = _fields(root, sub.service_id)
     data = _route(_mapping(root), PLAN_ROUTE)
-    if "plan" in service and _mapping(service["plan"]).get("neptune_id") != sub.current_plan.neptune_id:
-        raise UnexpectedResponse("Subscription loaders disagree about the active plan.")
     other_pending = service.get("pending_plan_id")
     if "pending_plan_id" in service:
         if _absent(other_pending) or other_pending == "":

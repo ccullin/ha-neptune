@@ -1,55 +1,60 @@
-# Neptune Internet for Home Assistant
+# Neptune Away Mode for Home Assistant
 
-**Beta 0.2.0** adds a native Away Mode switch for explicitly selected Neptune Internet services in Home Assistant. The integration signs in directly over HTTP and discovers services without a browser, external bridge, or service ID setup. The standalone CLI remains read-only for subscriptions.
+Use Neptune Away Mode to reduce internet costs at a holiday home while keeping Home Assistant, cameras, and other equipment connected. **v0.3.0** provides one switch per selected Neptune service and a bundled dashboard card. It runs directly over Neptune’s HTTP portal; no external bridge or browser is required on the HA host.
+
+**Live verification:** Native sign-in, service discovery, subscription reads, and the Home Assistant switch’s displayed state are verified live. Native plan-changing requests have been tested with mocks only. The 30 December 2026 restore was submitted by the legacy bridge, not this integration.
 
 ## Install and configure
 
-The beta targets Home Assistant 2026.10 or later.
+1. In **HACS (Home Assistant Community Store)**, search for **Neptune Internet**. If it is not listed, add `https://github.com/ccullin/ha-neptune` as a custom repository of type **Integration**. Download the desired release and restart Home Assistant. Requires Home Assistant 2026.10 or later.
+2. In Neptune, create a dedicated subaccount for Home Assistant and restrict its access to the intended internet services using Neptune’s access settings. Grant only the access needed to read those services and change their plans. HA service selection does not restrict the portal account itself. Protect the credentials and HA backups.
+3. In **Settings → Devices & services → Add integration → Neptune Internet**, sign in with that account. Select the internet services to control; a sole service is selected automatically.
+4. For each service, choose **Plan when Away Mode is off**. Change the selection or preference later under **Configure**. Saving settings never submits a plan change.
 
-- **HACS, once the repository is published:** In HACS, open **Custom repositories**, add the GitHub repository URL as an **Integration**, and download **Neptune Internet**. Restart Home Assistant.
-- **Local beta test:** Copy the `custom_components/neptune/` directory from this checkout into Home Assistant's `custom_components/` directory, then restart. Do not copy this repository's developer tooling, archive, or test dependencies.
+Turning **on** requests the service’s qualified Away Mode plan. Turning **off** from Away Mode requests the preferred normal plan you chose, not a presumed previous plan. Neither action resubmits if the service is already in the requested mode and no conflicting change is outstanding.
 
-In **Settings → Devices & services → Add integration**, choose **Neptune Internet** and enter the Neptune username and password. Home Assistant stores them in the standard config entry; protect your HA configuration and backups. No Keychain or additional packages are required on the HA host.
+## Add the bundled dashboard card
 
-Select the internet services to monitor (a sole service is selected automatically), then choose **Plan when Away Mode is off** for each service. You can edit both settings in the integration's **Configure** dialog. Saving configuration does not change a subscription. Upgraded 0.1.0 entries keep monitoring all services until you explicitly configure a selection; they do not get a switch or an inferred preferred plan through migration alone.
+After installation or upgrade, refresh the browser/app, edit your dashboard, and add the **Neptune Away Mode** card. In its visual editor, select the native Neptune Away Mode switch for the desired service. An optional display name overrides the service name. Repeat for other services if needed.
 
-Each monitored service gets a device. Its sensors show the current plan, monthly cost (AUD), subscribed speeds, Away Mode, pending plan, change progress, and provider hold. Missing pending-plan details or an unknown hold are shown as unknown. A clear hold alone does not mean a plan change is allowed.
+The integration serves the card and registers it with HA’s frontend. No separately maintained JavaScript file is required. If it is not listed on a frontend that does not load extra modules automatically, add `/neptune_card/neptune-away-mode-card.js` as a **JavaScript module** in **Settings → Dashboards → Resources** and refresh the frontend. A manual card configuration looks like:
 
-## Use Away Mode
+```yaml
+type: custom:neptune-away-mode-card
+entity: switch.your_neptune_away_mode
+name: Holiday home  # Optional
+```
 
-The Away Mode switch can change your Neptune subscription and its price. Turning it **on** requests that service's qualified Away Mode plan. Turning it **off** restores the configured preferred plan only if Away Mode is active; it leaves an already-normal plan alone. The switch shows the confirmed subscription, not the requested state. See its [eligibility attributes](docs/away-mode-control-design.md#switch-and-dashboard-contract) for blockers and progress.
+The card shows the confirmed plan, speed and monthly cost, and only shows pending or eligibility messages when relevant. Neptune controls plan-change restrictions. The card shows a date supplied by Neptune if one is present, or the provider’s message otherwise; neither the card nor the integration infers a time or enforces a local waiting period.
 
-The integration checks Neptune's current eligibility, qualification, holds and pending changes before sending. It does not impose a local waiting period or automatically retry an uncertain change. If Neptune has resolved a request but the switch is still blocked, follow the [administrator recovery procedure](docs/away-mode-control-design.md#recover-an-unresolved-submission). Avoid changing the same service concurrently through the Neptune portal, existing bridge automations, or Home Assistant.
+## Automate Away Mode
 
-The native write path was tested with mocked transport. Live POST acceptance and completion timing still need manual validation; test one service at a time before relying on automations.
+Use standard Home Assistant switch actions. Replace the example entity with your native Neptune switch. For example, in an automation that runs when the home becomes vacant:
 
-## Sessions and removal
+```yaml
+actions:
+  - action: switch.turn_on
+    target:
+      entity_id: switch.your_neptune_away_mode
+```
 
-The account polls every 30 minutes over one in-memory session. One automatic sign-in is attempted when an established local session expires. If the portal requires sign-in for another reason or rejects the credentials, use Home Assistant's **Reauthenticate** prompt. An access denial or security challenge stops polling; resolve it separately and reload the entry. See [architecture](docs/architecture.md) for the beta's validation limits.
+Use `switch.turn_off` in a separate automation for when people return. Test both directions manually on one service before relying on automations. Do not run bridge or portal plan changes for the same service in parallel. The backend checks eligibility on every action and never automatically replays an uncertain submission. See [administrator recovery](docs/away-mode-control-design.md#recover-an-unresolved-submission) if Neptune has resolved a request but HA still has an unresolved record.
 
-To remove it, delete the account entry in **Devices & services**, then uninstall the integration through HACS (or remove its manually copied directory) and restart. This does not change any Neptune service or remove the existing bridge setup.
+## Upgrade from earlier betas
 
-## Development and standalone CLI
+- **0.2.0:** Credentials, service selections, preferred plans, device IDs, and native switch IDs are retained. The old native subscription sensors (including the duplicate Away Mode binary sensor) are removed. Replace their dashboard references with the bundled card or use the [switch attributes](docs/away-mode-control-design.md#switch-and-dashboard-contract) in automations. Existing bridge entities and bridge configuration are untouched; select the native switch explicitly rather than a similarly named bridge entity.
+- **0.1.0:** Credentials are retained, but the old monitoring sensors are retired. Open **Configure** and select services and preferred plans to get the new switches; no restore plan is inferred.
 
-The CLI reads discovery, subscription status, and plan qualification only. It cannot submit a plan change.
+HA polls every 30 minutes. Temporary read failures recover on a later successful poll. If Neptune requires sign-in again, follow HA’s **Reauthenticate** prompt; an explicit denial or challenge stops polling rather than retrying access. Removing the integration does not change the subscription.
+
+## Development and read-only CLI
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-live.txt
 .venv/bin/python -B -m unittest discover -s tests -t . -v
 .venv/bin/python -B -m tools.neptune_status --fixture normal
+node --test frontend_tests/*.test.mjs
 ```
 
-For Home Assistant integration tests, create a separate Python 3.14 environment, install `requirements-test-ha.txt`, and run `python -B -m pytest ha_tests`. All automated tests mock Neptune.
-
-For an authorized live CLI check on macOS, grant access to the existing test Keychain item (`ha-neptune browser pilot`, account `local-test`). For new local test provisioning, use Keychain Access to store the JSON record `["test username", "test password"]` in the item's password field, not a file or command line. Legacy items remain compatible.
-
-```sh
-.venv/bin/python -B -m tools.neptune_status --live --list-services
-.venv/bin/python -B -m tools.neptune_status --live --service 'Your exact service name'
-.venv/bin/python -B -m tools.neptune_status --live --service 'Your exact service name' --plans
-```
-
-`--plans` adds that service's qualification catalogue, Away Mode quote, and read-only eligibility checks. A clear result reports no known blocker, not permission to change plans. See the [plan qualification and future change protocol](docs/plan-change-protocol.md).
-
-See the [verified HTTP protocol](docs/http-authentication.md), [development milestones](docs/development-plan.md), and [repository rules](AGENTS.md). `archive/` is local feasibility history and is excluded from Git and development tooling. `../neptune/` remains a read-only reference.
+For HA tests, install `requirements-test-ha.txt` in a separate Python 3.14 environment and run `python -B -m pytest ha_tests`. All automated Neptune requests are mocked. Authorized live CLI diagnostics use the locally provisioned test credentials; discovery, subscription status and qualification are read-only with respect to subscriptions. See the [protocol evidence](docs/plan-change-protocol.md), [development milestones](docs/development-plan.md), and [repository rules](AGENTS.md).

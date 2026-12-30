@@ -108,6 +108,8 @@ def _provider_hold(service: dict[str, Any], plan: dict[str, Any]) -> str | None:
 def _subscription(root: Any, service_id: str) -> Subscription:
     label, service, fields = _fields(root, service_id)
     current = _plan(fields.get("plan"), fields.get("plan_label"))
+    if "plan" in service and _mapping(service["plan"]).get("neptune_id") != current.neptune_id:
+        raise UnexpectedResponse("Subscription loaders disagree about the active plan.")
     started_at = fields.get("plan_change_started_at")
     if _absent(started_at) or (type(started_at) is int and started_at == 0):
         started_at = None

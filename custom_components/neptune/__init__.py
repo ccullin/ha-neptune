@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .const import DOMAIN, PLATFORMS
+from .const import DOMAIN, ENTRY_VERSION, PLATFORMS
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -25,18 +25,20 @@ CONFIG_SCHEMA = _validate_config
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the administrator's read-only recovery action once."""
+    """Register recovery and the bundled dashboard module once per HA process."""
+    from .frontend import async_setup_card
     from .recovery import async_setup_recovery
 
     async_setup_recovery(hass)
+    await async_setup_card(hass)
     return True
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry[NeptuneCoordinator]) -> bool:
-    """Retain Beta 1's service set and never infer a preferred plan on migration."""
-    if entry.version == 1:
-        hass.config_entries.async_update_entry(entry, version=2)
-    return entry.version == 2
+    """Preserve credentials, selections and preferences; never infer a plan."""
+    if entry.version in (1, 2):
+        hass.config_entries.async_update_entry(entry, version=ENTRY_VERSION)
+    return entry.version == ENTRY_VERSION
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry[NeptuneCoordinator]) -> bool:
@@ -49,6 +51,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry[NeptuneCoord
     try:
         await coordinator.async_config_entry_first_refresh()
         entry.runtime_data = coordinator
+        _remove_retired_entities(hass, entry.entry_id)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         if coordinator.selected_services is not None:
             _remove_deselected_devices(hass, entry.entry_id, coordinator.selected_services)
@@ -57,6 +60,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry[NeptuneCoord
         if not complete:
             await coordinator.async_shutdown()
     return True
+
+
+def _remove_retired_entities(hass: HomeAssistant, entry_id: str) -> None:
+    from homeassistant.helpers import entity_registry as er
+
+    entities = er.async_get(hass)
+    for entity in er.async_entries_for_config_entry(entities, entry_id):
+        if entity.platform == DOMAIN and entity.domain in ("sensor", "binary_sensor"):
+            entities.async_remove(entity.entity_id)
 
 
 def _remove_deselected_devices(hass: HomeAssistant, entry_id: str, selected: frozenset[str]) -> None:

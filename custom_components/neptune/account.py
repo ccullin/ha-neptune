@@ -39,6 +39,15 @@ class ServiceReading:
 AccountReadings = dict[str, ServiceReading]
 
 
+@dataclass(frozen=True)
+class ControlSnapshot:
+    subscription: Subscription = field(repr=False)
+    qualified: tuple[ServicePlanOptions, bool] | None = field(default=None, repr=False)
+    context_verified: bool = False
+    issue: str | None = None
+    blocked_by: type[SignInRequired] | type[AccessDenied] | None = None
+
+
 def _account_unique_id(portal: PortalSession, username: str) -> str:
     if portal.account_id is not None:
         return f"ory:{portal.account_id}"
@@ -158,21 +167,34 @@ class NeptuneAccount:
     async def qualify(self, selected: tuple[str, ...]) -> dict[str, ServicePlanOptions]:
         return await self._manager.run(lambda portal: _qualify_services(portal, selected))
 
-    async def control_snapshot(self, service_id: str) -> tuple[Subscription, ServicePlanOptions | None, bool]:
-        async def read(portal: PortalSession):
+    async def control_snapshot(self, service_id: str) -> ControlSnapshot:
+        context: PlanContext | None = None
+
+        async def read(portal: PortalSession) -> ControlSnapshot:
+            nonlocal context
+            context = None
             async with _plan_errors():
-                context = await portal.plan_context(service_id)
+                subscription, context = await portal.plan_snapshot(service_id)
+            if context is None:
+                return ControlSnapshot(subscription, issue="control context: unexpected_response")
             try:
                 async with _plan_errors():
                     options = await portal.qualify_context(context)
             except (SignInRequired, AccessDenied):
                 raise
-            except ReadError:
-                # A verified subscription remains usable without qualification.
-                options = None
-            return context.subscription, options, portal.supports_plan_changes
+            except ReadError as exc:
+                return ControlSnapshot(subscription, context_verified=True, issue=f"qualification: {exc.outcome.value}")
+            return ControlSnapshot(subscription, (options, portal.supports_plan_changes), context_verified=True)
 
-        return await self._manager.run(read)
+        try:
+            return await self._manager.run(read)
+        except (SignInRequired, AccessDenied) as exc:
+            if context is None:
+                raise
+            # The manager has already blocked the session. Preserve only the
+            # fresh subscription, not any authorization to keep polling or write.
+            return ControlSnapshot(context.subscription, issue=f"qualification: {exc.outcome.value}",
+                                   blocked_by=type(exc))
 
     @staticmethod
     async def _change_context(portal: PortalSession, service_id: str, *, discover: bool) -> PlanContext:
