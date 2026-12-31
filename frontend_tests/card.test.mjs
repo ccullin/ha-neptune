@@ -107,6 +107,30 @@ test("dispatches one standard HA switch action for the configured entity without
   assert.equal(card._button.props.get("aria-checked"), "true");
 });
 
+test("opens or reloads with one read-only refresh, never refreshes on state updates or renders", () => {
+  const Card = custom.get("neptune-away-mode-card");
+  const calls = [];
+  const hass = { states: { [entity]: normal }, callService(...args) { calls.push(args); } };
+  const card = new Card();
+  card.connectedCallback();
+  card.setConfig(config);
+  assert.equal(calls.length, 0); // The mount can happen before HA supplies state.
+  card.hass = hass;
+  card.hass = { ...hass, states: { [entity]: update({ plan_change_allowed: false }) } };
+  card.setConfig({ ...config, name: "Renamed" });
+  card._render();
+  assert.deepEqual(calls, [["homeassistant", "update_entity", { entity_id: entity }]]);
+
+  card.disconnectedCallback();
+  card.connectedCallback(); // Navigate away and back.
+  const reloaded = new Card(); // A new browser document gets a new instance.
+  reloaded.setConfig(config);
+  reloaded.hass = { ...hass, states: { [entity]: { state: "unavailable", attributes: {} } } };
+  assert.equal(calls.length, 2);
+  reloaded.connectedCallback();
+  assert.deepEqual(calls, Array.from({ length: 3 }, () => ["homeassistant", "update_entity", { entity_id: entity }]));
+});
+
 test("editor lists only native switches and emits entity and optional name changes", async () => {
   const registry = [
     { entity_id: second, platform: "neptune", original_name: "Other Neptune" },

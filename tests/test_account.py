@@ -5,7 +5,9 @@ from unittest.mock import patch
 
 from custom_components.neptune.account import NeptuneAccount, NoInternetServices, validate_account
 from custom_components.neptune.discovery import InternetService
-from custom_components.neptune.exceptions import AccessDenied, InvalidCredentials, ServiceUnavailable, SessionExpired, SignInRequired
+from custom_components.neptune.exceptions import (
+    AccessDenied, InvalidCredentials, RateLimited, ServiceUnavailable, SessionExpired, SignInRequired,
+)
 from custom_components.neptune.http_portal import PortalAuthError
 from custom_components.neptune.transport import FixtureTransport
 
@@ -119,6 +121,20 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(AccessDenied):
                 await account.read()
         self.assertEqual((auth.opened, auth.closed), (1, 1))
+
+    async def test_sign_in_rate_limit_retains_provider_pause(self):
+        auth, account = self.runtime(RateLimited(250), Portal())
+        with patch("custom_components.neptune.session.monotonic") as clock:
+            clock.return_value = 1000
+            with self.assertRaises(RateLimited):
+                await account.read()
+            clock.return_value += 61  # Longer than the generic sign-in cooldown.
+            with self.assertRaises(RateLimited):
+                await account.read()
+            self.assertEqual(auth.opened, 1)
+            clock.return_value += 189
+            self.assertEqual(len(await account.read()), 2)
+            self.assertEqual(auth.opened, 2)
 
     async def test_invalid_credentials_and_account_replacement_fail_closed(self):
         with patch("custom_components.neptune.account.portal_session", Auth(PortalAuthError("password", "invalid_credentials", 400))):

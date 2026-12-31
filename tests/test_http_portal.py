@@ -1,5 +1,7 @@
 import json
 import unittest
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from html import escape
 from http.cookies import SimpleCookie
@@ -13,7 +15,7 @@ if find_spec("aiohttp") is None:
 
 from custom_components.neptune.client import NeptuneClient, plan_data_url
 from custom_components.neptune.discovery import ServiceDiscoveryError
-from custom_components.neptune.exceptions import SessionExpired, SignInRequired, SubscriptionMismatch
+from custom_components.neptune.exceptions import RateLimited, SessionExpired, SignInRequired, SubscriptionMismatch
 from custom_components.neptune.http_portal import PortalAuthError, PortalSession, portal_session
 from tools import local_keychain, neptune_status
 
@@ -139,10 +141,20 @@ class HTTPPortalTests(unittest.IsolatedAsyncioTestCase):
     async def test_challenge_or_denial_stops_without_sending_credentials(self):
         for reply, result in ((Reply(403), "request_denied_or_challenged"),
                               (Reply(200, {"CF-Mitigated": "challenge"}), "interactive_challenge_required"),
-                              (Reply(429), "rate_limited")):
+                              (Reply(429, {"CF-Mitigated": "challenge"}), "interactive_challenge_required")):
             http = FakeHTTP([reply])
             with self.assertRaisesRegex(PortalAuthError, result):
                 await self.read(http)
+            self.assertEqual(len(http.calls), 1)
+
+    async def test_rate_limit_respects_retry_after_seconds_and_http_date(self):
+        future = format_datetime(datetime.now(UTC) + timedelta(minutes=10), usegmt=True)
+        for header, minimum, maximum in (("", 120, 120), ("240", 240, 240), (future, 590, 600)):
+            http = FakeHTTP([Reply(429, {"Retry-After": header})])
+            with self.assertRaises(RateLimited) as caught:
+                await self.read(http)
+            self.assertLessEqual(minimum, caught.exception.retry_after)
+            self.assertLessEqual(caught.exception.retry_after, maximum)
             self.assertEqual(len(http.calls), 1)
 
     async def test_password_error_requires_explicit_ory_invalid_credentials_message(self):

@@ -13,7 +13,6 @@ from .validation import valid_id
 
 class Submission(Enum):
     UNVERIFIED = auto()
-    RATE_LIMITED = auto()
 
 
 def confirmed(subscription: Subscription, target: str) -> bool:

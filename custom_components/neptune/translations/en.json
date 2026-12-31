@@ -85,7 +85,7 @@
     "local_submission_unconfirmed": {"message": "The previous submission has not been confirmed. Do not resubmit. If Neptune confirms it is resolved, use the Acknowledge resolved plan change action."},
     "local_storage_unavailable": {"message": "Home Assistant could not access the plan-change safety journal."},
     "live_writes_disabled": {"message": "Live plan changes are disabled in this build."},
-    "provider_rate_limited": {"message": "Neptune rate-limited the submission. The outcome is unconfirmed; do not resubmit."},
+    "provider_rate_limited": {"message": "Neptune rate-limited requests. Wait for status to refresh; do not retry an unconfirmed change."},
     "change_auth_required": {"message": "Neptune requires sign-in again. Reauthenticate; do not retry an unconfirmed change."},
     "change_access_denied": {"message": "Neptune denied access or requires an interactive challenge. Resolve it with Neptune before reloading; do not retry an unconfirmed change."}
   },

@@ -8,11 +8,10 @@ from dataclasses import replace
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
-from custom_components.neptune import changes
 from custom_components.neptune.account import NeptuneAccount
 from custom_components.neptune.changes import Attempt, AwayModeChanges, ChangeBlocked, ChangeJournal, Reason
 from custom_components.neptune.client import plan_data_url
-from custom_components.neptune.exceptions import AccessDenied, SignInRequired, SubscriptionMismatch, UnexpectedResponse
+from custom_components.neptune.exceptions import AccessDenied, RateLimited, SignInRequired, SubscriptionMismatch, UnexpectedResponse
 from custom_components.neptune.http_portal import PortalAuthError, portal_session
 from custom_components.neptune.models import AWAY_PLAN_ID
 from custom_components.neptune.plan_request import PlanChangeRequest
@@ -88,8 +87,7 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
 
         # Exercise the real account and portal factory, including authentication,
         # against an in-memory transport that cannot open a socket.
-        with (patch("custom_components.neptune.http_portal.aiohttp.ClientSession", http),
-              patch.object(changes, "_VERIFY_DELAYS", (0, 0, 0))):
+        with patch("custom_components.neptune.http_portal.aiohttp.ClientSession", http):
             yield controller, http, store
 
     async def test_poll_qualifies_the_single_subscription_read_without_writing(self):
@@ -128,7 +126,15 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
         }})
         with self.scenario(reads(plan_page("away")) + [Reply(202), data(plan_page("pending-restore")),
                            data(still_pending), data(plan_page("custom-normal"))]) as (ctrl, http, _):
-            await ctrl.change(SERVICE, False)
+            with self.assertRaisesRegex(ChangeBlocked, Reason.PENDING):
+                await ctrl.change(SERVICE, False)
+            record = ctrl.journal.attempt(SERVICE)
+            still_pending = await ctrl.account.read_change_subscription(SERVICE)
+            await ctrl.journal.reconcile(still_pending, record)
+            self.assertIs(ctrl.journal.attempt(SERVICE), record)
+            complete = await ctrl.account.read_change_subscription(SERVICE)
+            await ctrl.journal.reconcile(complete, record)
+            self.assertIsNone(ctrl.journal.attempt(SERVICE))
             self.assertEqual(len(http.posts), 1)
             self.assertEqual(parse_qs(http.posts[0][2].decode()), {
                 "subId": [f"SUBSCRIPTION#{SERVICE}"], "planID": [_TARGET], "action": ["update"],
@@ -252,10 +258,10 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_http_error_rate_limit_and_conflicting_pending_remain_unconfirmed(self):
         for response, observed, reason in (
-            (Reply(422), [data(plan_page())] * 3, Reason.UNCONFIRMED),
+            (Reply(422), [data(plan_page())], Reason.UNCONFIRMED),
             (Reply(429), [], Reason.RATE_LIMITED),
-            (Reply(200), [data(plan_page("pending-restore"))] * 3, Reason.UNCONFIRMED),
-            (Reply(200), [data(plan_page("pending-away"))] * 3, Reason.PENDING),
+            (Reply(200), [data(plan_page("pending-restore"))], Reason.UNCONFIRMED),
+            (Reply(200), [data(plan_page("pending-away"))], Reason.PENDING),
         ):
             with self.scenario(reads(plan_page()) + [response, *observed]) as (ctrl, http, _):
                 with self.assertRaisesRegex(ChangeBlocked, reason.value):
@@ -263,6 +269,25 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(http.posts), 1)
                 self.assertEqual(ctrl.journal.attempt(SERVICE).unresolved_target, AWAY_PLAN_ID)
                 self.assertEqual(len(http.calls), len(http.sequence))
+
+    async def test_retry_after_blocks_reads_and_explicit_actions_on_the_existing_session(self):
+        sequence = reads(plan_page()) + [Reply(429, {"Retry-After": "240"}), data(plan_page("away"))]
+        with self.scenario(sequence) as (ctrl, http, _), patch("custom_components.neptune.session.monotonic") as clock:
+            clock.return_value = 100.0
+            with self.assertRaisesRegex(ChangeBlocked, Reason.RATE_LIMITED):
+                await ctrl.change(SERVICE, True)
+            self.assertEqual(ctrl.account.rate_limit_remaining, 240)
+            clock.return_value += 180
+            with self.assertRaises(RateLimited):
+                await ctrl.account.control_snapshot(SERVICE)
+            with self.assertRaisesRegex(ChangeBlocked, Reason.RATE_LIMITED):
+                await ctrl.change(SERVICE, False)
+            self.assertEqual(len(http.calls), len(http.sequence) - 1)
+            clock.return_value += 60
+            sub = await ctrl.account.read_change_subscription(SERVICE)
+            await ctrl.journal.reconcile(sub, ctrl.journal.attempt(SERVICE))
+            self.assertIsNone(ctrl.journal.attempt(SERVICE))
+            self.assertEqual(len(http.posts), 1)
 
     async def test_concurrent_duplicate_and_cancelled_operation_hold_a_durable_reservation(self):
         with self.scenario(reads(plan_page())) as (ctrl, http, store):
@@ -325,7 +350,7 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.data["attempts"], {})
 
     async def test_restart_reconciles_exact_target_then_allows_reverse_with_no_local_delay(self):
-        with self.scenario(reads(plan_page()) + [TimeoutError(), *[data(plan_page())] * 3]) as (ctrl, _, store):
+        with self.scenario(reads(plan_page()) + [TimeoutError(), data(plan_page())]) as (ctrl, _, store):
             with self.assertRaisesRegex(ChangeBlocked, Reason.UNCONFIRMED):
                 await ctrl.change(SERVICE, True)
         away = plan_page("away", details={"plan_change_started_at": _NOW})

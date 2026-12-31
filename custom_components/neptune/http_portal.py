@@ -7,6 +7,8 @@ import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import UUID
@@ -17,7 +19,7 @@ from yarl import URL
 from .client import plan_data_url
 from .decoder import MAX_BYTES, TaggedValue, decode
 from .discovery import PORTAL_HOME, PORTAL_ORIGIN, InternetService, parse_internet_services
-from .exceptions import AccessDenied, DecodeError, SessionExpired, SignInRequired
+from .exceptions import AccessDenied, DecodeError, RateLimited, SessionExpired, SignInRequired
 from .models import Subscription
 from .parser import PLAN_ROUTE
 from .plan_request import PlanChangeRequest, ReservePlanChange, Submission
@@ -164,6 +166,20 @@ def _flow(reply: Response, flow_id: str, method: str, stage: str) -> _Flow:
     return _Flow(action, csrf[0])
 
 
+def _retry_delay(header: str) -> float:
+    value = header.strip()
+    if value.isascii() and value.isdecimal() and len(value) <= 10:
+        return max(60, int(value))
+    if 0 < len(value) <= 128:
+        try:
+            when = parsedate_to_datetime(value)
+            if when.tzinfo is not None:
+                return max(60, (when - datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return 120
+
+
 async def _send(session: aiohttp.ClientSession, method: Literal["GET", "POST"], url: str, stage: str, *,
                 accept: str = "text/html", form: Mapping[str, str] | bytes | None = None,
                 body_statuses: tuple[int, ...] = (), limit: int = _MAX_JSON) -> Response:
@@ -181,10 +197,11 @@ async def _send(session: aiohttp.ClientSession, method: Literal["GET", "POST"], 
                 "Content-Type", "Location", "X-Middleware-Rewrite", "CF-Mitigated"
             ) if name in raw.headers}
             challenged = raw.headers.get("CF-Mitigated", "").lower() == "challenge"
-            denied = challenged or raw.status in (401, 403, 429)
+            if raw.status == 429 and not challenged:
+                raise RateLimited(_retry_delay(raw.headers.get("Retry-After", "")))
+            denied = challenged or raw.status in (401, 403)
             if denied and stage != "plan_read":
-                result = ("interactive_challenge_required" if challenged else
-                          "rate_limited" if raw.status == 429 else "request_denied_or_challenged")
+                result = "interactive_challenge_required" if challenged else "request_denied_or_challenged"
                 raise PortalAuthError(stage, result, raw.status)
             body = bytearray()
             if not denied and raw.status in body_statuses and _media_matches(raw.headers.get("Content-Type", ""), accept):
@@ -359,7 +376,7 @@ class PortalSession:
                 raise AccessDenied() from None
             if exc.status == 401:
                 raise SignInRequired() from None
-            return Submission.RATE_LIMITED if exc.status == 429 else Submission.UNVERIFIED
+            return Submission.UNVERIFIED
         if (300 <= reply.status < 400 and is_portal_login_redirect(reply.header("Location"))) or not _has_cookie(
             self._session, url, "auth-session"
         ):

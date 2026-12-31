@@ -35,6 +35,14 @@ class ServiceUnavailable(ReadError):
     outcome = PlanReadOutcome.UNAVAILABLE
 
 
+class RateLimited(ServiceUnavailable):
+    """Neptune asked this account to pause requests."""
+
+    def __init__(self, retry_after: float = 120) -> None:
+        self.retry_after = retry_after
+        super().__init__("Neptune rate-limited requests.")
+
+
 class TransportError(ServiceUnavailable):
     """A connection or request timeout prevented a read."""
 

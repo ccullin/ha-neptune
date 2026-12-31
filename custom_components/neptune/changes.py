@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -13,13 +13,12 @@ from time import time
 from typing import Protocol
 
 from .account import NeptuneAccount
-from .exceptions import AccessDenied, ReadError, SignInRequired
+from .exceptions import AccessDenied, RateLimited, ReadError, SignInRequired
 from .models import AWAY_PLAN_ID, Subscription
-from .plan_request import PlanChangeRequest, Submission, confirmed
+from .plan_request import PlanChangeRequest, confirmed
 from .plans import ProviderRestriction, ServicePlanOptions, TargetEligibility
 from .validation import valid_id
 
-_VERIFY_DELAYS = (0, 3, 10, 20, 30)
 _VERIFY_TIMEOUT = 120
 
 
@@ -44,8 +43,9 @@ class Reason(StrEnum):
 
 
 class ChangeBlocked(Exception):
-    def __init__(self, reason: Reason) -> None:
+    def __init__(self, reason: Reason, *, readback_done: bool = False) -> None:
         self.reason = reason
+        self.readback_done = readback_done
         super().__init__(reason.value)
 
 
@@ -188,13 +188,17 @@ _RESTRICTIONS = {
 class AwayModeChanges:
     def __init__(self, account: NeptuneAccount, journal: ChangeJournal, selected: frozenset[str],
                  preferred_plans: Mapping[str, str], notify: Callable[[], None],
-                 *, clock: Callable[[], float] = time) -> None:
+                 *, clock: Callable[[], float] = time,
+                 on_send: Callable[[str], None] | None = None,
+                 readback: Callable[[str], Awaitable[Subscription | None]] | None = None) -> None:
         self.account = account
         self.journal = journal
         self.selected = selected
         self.preferred_plans = preferred_plans
         self._notify = notify
         self._clock = clock
+        self._on_send = on_send
+        self._readback = readback or account.read_change_subscription
         self._submitting: dict[str, str | None] = {}
         self.stopped = False
 
@@ -263,10 +267,11 @@ class AwayModeChanges:
             finally:
                 self._notify()
 
-    async def change(self, service_id: str, away: bool) -> None:
+    async def change(self, service_id: str, away: bool) -> bool:
+        """Return True for a submitted and confirmed change, False for a no-op."""
         async with self._service_operation(service_id):
             try:
-                await self._change(service_id, away)
+                return await self._change(service_id, away)
             finally:
                 self._submitting.pop(service_id, None)
 
@@ -283,7 +288,7 @@ class AwayModeChanges:
                 raise ChangeBlocked(Reason.NOT_SELECTED)
             await self.journal.replace(service_id, attempt, None)
 
-    async def _change(self, service_id: str, away: bool) -> None:
+    async def _change(self, service_id: str, away: bool) -> bool:
         reserved: Attempt | None = None
         target_label: str | None = None
 
@@ -323,6 +328,8 @@ class AwayModeChanges:
             def mark_sending() -> None:
                 nonlocal reserved
                 reserved = attempt
+                if self._on_send is not None:
+                    self._on_send(service_id)
 
             try:
                 await self.journal.replace(service_id, None, attempt)
@@ -337,42 +344,33 @@ class AwayModeChanges:
                 if reserved is None and not self.journal.failed:
                     await self.journal.replace(service_id, attempt, None)
 
-        outcome = await self.account.change_plan(service_id, select_target, prepare, reserve)
+        try:
+            outcome = await self.account.change_plan(service_id, select_target, prepare, reserve)
+        except RateLimited:
+            raise ChangeBlocked(Reason.RATE_LIMITED) from None
         if outcome is None:
-            return
-        if outcome is Submission.RATE_LIMITED:
-            raise ChangeBlocked(Reason.RATE_LIMITED)
+            return False
         assert reserved is not None
         await self._verify(service_id, reserved)
+        return True
 
     async def _verify(self, service_id: str, reserved: Attempt) -> None:
+        """Do one bounded readback; the HA coordinator owns any further polling."""
         target = reserved.unresolved_target
-        pending = False
         try:
             async with asyncio.timeout(_VERIFY_TIMEOUT):
-                for delay in _VERIFY_DELAYS:
-                    await asyncio.sleep(delay)
-                    if self.stopped:
-                        break
-                    try:
-                        sub = await self.account.read_change_subscription(service_id)
-                    except (AccessDenied, SignInRequired):
-                        raise
-                    except ReadError:
-                        pending = False
-                        continue
-                    if sub.service_id != service_id:
-                        pending = False
-                        continue
-                    if confirmed(sub, target):
-                        break
-                    change = sub.pending_change
-                    pending = change is not None and (change.plan.neptune_id == target if change.plan is not None
-                                                       else change.reported_plan_id == target)
-                else:
-                    raise ChangeBlocked(Reason.PENDING if pending else Reason.UNCONFIRMED)
-        except TimeoutError:
-            raise ChangeBlocked(Reason.UNCONFIRMED) from None
-        if self.stopped:
-            raise ChangeBlocked(Reason.UNCONFIRMED)
+                sub = await self._readback(service_id)
+        except (AccessDenied, SignInRequired):
+            raise
+        except RateLimited:
+            raise ChangeBlocked(Reason.RATE_LIMITED, readback_done=True) from None
+        except (ReadError, TimeoutError):
+            raise ChangeBlocked(Reason.UNCONFIRMED, readback_done=True) from None
+        if self.stopped or sub is None or sub.service_id != service_id:
+            raise ChangeBlocked(Reason.UNCONFIRMED, readback_done=True)
+        if not confirmed(sub, target):
+            change = sub.pending_change
+            pending = change is not None and (change.plan.neptune_id == target if change.plan is not None
+                                              else change.reported_plan_id == target)
+            raise ChangeBlocked(Reason.PENDING if pending else Reason.UNCONFIRMED, readback_done=True)
         await self.journal.replace(service_id, reserved, None)

@@ -1,8 +1,8 @@
 # Neptune Away Mode for Home Assistant
 
-Use Neptune Away Mode to reduce internet costs at a holiday home while keeping Home Assistant, cameras, and other equipment connected. **v0.3.0** provides one switch per selected Neptune service and a bundled dashboard card. It runs directly over Neptune’s HTTP portal; no external bridge or browser is required on the HA host.
+Use Neptune Away Mode to reduce internet costs at a holiday home while keeping Home Assistant, cameras, and other equipment connected. **v0.3.1** provides one switch per selected Neptune service and a bundled dashboard card. It runs directly over Neptune’s HTTP portal; no external bridge or browser is required on the HA host.
 
-**Live verification:** Native sign-in, service discovery, subscription reads, and the Home Assistant switch’s displayed state are verified live. Native plan-changing requests have been tested with mocks only. The 30 December 2026 restore was submitted by the legacy bridge, not this integration.
+**Live verification:** The owner activated Away Mode using native v0.3.0 and saw the confirmed plan, pending change, completion, and provider date in Home Assistant. Restoring the configured normal plan, automatic recovery of eligibility, and v0.3.1 polling and refresh timing still need live validation. The earlier 30 December restore used the legacy bridge.
 
 ## Install and configure
 
@@ -25,7 +25,9 @@ entity: switch.your_neptune_away_mode
 name: Holiday home  # Optional
 ```
 
-The card shows the confirmed plan, speed and monthly cost, and only shows pending or eligibility messages when relevant. Neptune controls plan-change restrictions. The card shows a date supplied by Neptune if one is present, or the provider’s message otherwise; neither the card nor the integration infers a time or enforces a local waiting period.
+The card shows the confirmed plan, speed and monthly cost, plus pending or restriction messages when relevant. Opening it or refreshing the browser asks HA for fresh status. Requests from multiple cards and tabs are grouped; the card does not poll the browser or contact Neptune itself. If the card is initially absent after installation or upgrade, refresh the browser or HA app.
+
+Neptune controls eligibility. A provider-supplied next-change date is informational: the toggle stays blocked until Neptune actually clears the hold and the other checks pass. No plan change is queued or retried when eligibility returns.
 
 ## Automate Away Mode
 
@@ -42,10 +44,11 @@ Use `switch.turn_off` in a separate automation for when people return. Test both
 
 ## Upgrade from earlier betas
 
+- **0.3.0:** No configuration, device or switch ID changes. Refresh the browser/app to load the updated card.
 - **0.2.0:** Credentials, service selections, preferred plans, device IDs, and native switch IDs are retained. The old native subscription sensors (including the duplicate Away Mode binary sensor) are removed. Replace their dashboard references with the bundled card or use the [switch attributes](docs/away-mode-control-design.md#switch-and-dashboard-contract) in automations. Existing bridge entities and bridge configuration are untouched; select the native switch explicitly rather than a similarly named bridge entity.
 - **0.1.0:** Credentials are retained, but the old monitoring sensors are retired. Open **Configure** and select services and preferred plans to get the new switches; no restore plan is inferred.
 
-HA polls every 30 minutes. Temporary read failures recover on a later successful poll. If Neptune requires sign-in again, follow HA’s **Reauthenticate** prompt; an explicit denial or challenge stops polling rather than retrying access. Removing the integration does not change the subscription.
+HA normally polls every 30 minutes. After submission or while Neptune reports a pending change, HA checks the affected service about every 30 seconds initially and gradually slows if the change takes longer. It shows completion when confirmed and returns to its normal schedule. Temporary failures recover on a later successful poll; provider rate limits may lengthen the wait. If Neptune requires sign-in again, follow HA’s **Reauthenticate** prompt; an explicit denial or challenge stops polling rather than retrying access. Removing the integration does not change the subscription.
 
 ## Development and read-only CLI
 

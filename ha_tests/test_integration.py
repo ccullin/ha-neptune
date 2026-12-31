@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -21,12 +22,13 @@ from homeassistant.core import Context  # noqa: E402
 from homeassistant.data_entry_flow import FlowResultType  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError, Unauthorized  # noqa: E402
 from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: E402
-from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
+from homeassistant.setup import async_setup_component  # noqa: E402
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed  # noqa: E402
 
-from custom_components.neptune import account, changes  # noqa: E402
+from custom_components.neptune import account, session  # noqa: E402
 from custom_components.neptune.const import CONF_PREFERRED_PLANS, CONF_SELECTED_SERVICES, DOMAIN, NAME, SCAN_INTERVAL  # noqa: E402
 from custom_components.neptune.discovery import InternetService  # noqa: E402
-from custom_components.neptune.exceptions import AccessDenied, SessionExpired, SignInRequired, UnexpectedResponse  # noqa: E402
+from custom_components.neptune.exceptions import AccessDenied, RateLimited, SessionExpired, SignInRequired, UnexpectedResponse  # noqa: E402
 from custom_components.neptune.http_portal import PortalAuthError  # noqa: E402
 from custom_components.neptune.models import AWAY_PLAN_ID  # noqa: E402
 from custom_components.neptune.plan_request import Submission  # noqa: E402
@@ -64,6 +66,7 @@ class Provider:
         self.closed = 0
         self.auth_failure = None
         self.read_failure = None
+        self.discovery_reads = 0
         self.plan_reads = []
         self.qualification_reads = []
         self.write_capabilities = []
@@ -93,6 +96,7 @@ class Provider:
             self.closed += 1
 
     async def list_services(self):
+        self.discovery_reads += 1
         if self.read_failure:
             failure, self.read_failure = self.read_failure, None
             raise failure
@@ -136,6 +140,28 @@ class Provider:
 def hass_config_dir(hass_tmp_config_dir):
     """Isolate the real plan-change journal in each HA test."""
     return hass_tmp_config_dir
+
+
+@pytest.fixture
+def advance_poll(hass, monkeypatch):
+    """Run real HA-scheduled refreshes with an advanced monotonic clock."""
+    original_time = hass.loop.time
+    elapsed = 0.0
+
+    def clock():
+        return original_time() + elapsed
+
+    monkeypatch.setattr(hass.loop, "time", clock)
+    monkeypatch.setattr(hass.loop, "slow_callback_duration", 3600)
+    monkeypatch.setattr(session, "monotonic", clock)
+
+    async def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    return advance
 
 
 @pytest.fixture
@@ -593,8 +619,7 @@ async def test_switch_never_optimistic_and_confirmed_change_does_not_block_rever
     assert len(provider.submissions) == 2
 
 
-async def test_async_pending_keeps_switch_off_then_poll_reconciles_after_reload(hass, provider, monkeypatch):
-    monkeypatch.setattr(changes, "_VERIFY_DELAYS", (0, 0, 0))
+async def test_async_pending_keeps_switch_off_then_poll_reconciles_after_reload(hass, provider):
     provider.bodies[SERVICE] = fixture("normal")
     provider.offers[SERVICE] = [normal_plan("TEST-NORMAL")]
 
@@ -646,7 +671,7 @@ async def test_switch_auth_failures_stop_and_use_native_ha_handling(hass, provid
     assert hass.states.get(switch).state == STATE_UNAVAILABLE
     flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
     assert any(flow["context"]["source"] == SOURCE_REAUTH for flow in flows) is reauth
-    assert (entry.runtime_data.update_interval is not None) is reauth
+    assert entry.runtime_data.update_interval is None
     assert not provider.submissions
     assert provider.opened == provider.closed == 1
 
@@ -667,9 +692,8 @@ async def test_switch_uses_fresh_qualification_after_advisory_becomes_stale(hass
 
 
 async def test_recovery_clears_only_local_record_and_requires_admin_confirmation(
-    hass, provider, monkeypatch, hass_admin_user, hass_read_only_user,
+    hass, provider, hass_admin_user, hass_read_only_user,
 ):
-    monkeypatch.setattr(changes, "_VERIFY_DELAYS", (0, 0, 0))
     provider.bodies[SERVICE] = fixture("normal")  # A different normal plan from the preference.
 
     async def unknown_reply(request):
@@ -726,3 +750,155 @@ async def test_recovery_clears_only_local_record_and_requires_admin_confirmation
     await switch_action(hass, switch, "turn_off")
     await switch_action(hass, switch, "turn_off")
     assert len(provider.submissions) == 1
+
+
+async def test_routine_30_minute_poll_uses_provider_hold_not_the_display_date(hass, provider, advance_poll):
+    normal = fixture("normal")
+
+    def hold(date):
+        return with_provider_hold(normal, service=..., plan=f"You can change your plan again from {date}.")
+
+    provider.bodies[SERVICE] = hold("1 Jan 2000")
+    entry = await setup_entry(hass, _CONTROL)
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    assert entry.runtime_data.update_interval == SCAN_INTERVAL
+    assert hass.states.get(switch).attributes["next_change_date"] == "2000-01-01"
+    assert not hass.states.get(switch).attributes["plan_change_allowed"]
+
+    await advance_poll(1790)
+    assert provider.plan_reads == [SERVICE]
+    await advance_poll(11)
+    assert provider.plan_reads == [SERVICE] * 2
+    assert not hass.states.get(switch).attributes["plan_change_allowed"]
+
+    # A new far-future date is still just display text; clearing the actual hold
+    # does not wait for that date. The backend never schedules a change.
+    provider.bodies[SERVICE] = hold("31 Dec 2099")
+    await advance_poll(1801)
+    assert hass.states.get(switch).attributes["next_change_date"] == "2099-12-31"
+    assert not hass.states.get(switch).attributes["plan_change_allowed"]
+    provider.bodies[SERVICE] = normal
+    await advance_poll(1801)
+    assert hass.states.get(switch).attributes["plan_change_allowed"]
+    assert hass.states.get(switch).attributes["next_change_date"] is None
+    assert not provider.submissions
+
+
+async def test_adaptive_poll_publishes_late_completion_for_only_watched_service(hass, provider, advance_poll):
+    provider.bodies[SERVICE] = fixture("normal")
+    provider.offers[SERVICE] = [normal_plan("TEST-NORMAL")]
+    entry = await setup_entry(hass)
+    coord = entry.runtime_data
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    other = entity_id(hass, "switch", _SECOND, "away_mode")
+    initial_other = hass.states.get(other).attributes.copy()
+
+    async def send(request):
+        assert request.target == AWAY_PLAN_ID
+        provider.bodies[SERVICE] = fixture("pending-away")
+        return Submission.UNVERIFIED
+
+    provider.on_submit = send
+    with pytest.raises(HomeAssistantError) as error:
+        await switch_action(hass, switch, "turn_on")
+    assert error.value.translation_key == "provider_change_pending"
+    state = hass.states.get(switch)
+    assert state.state == STATE_OFF and state.attributes["pending_plan"] == "Away Mode"
+    assert not state.attributes["plan_change_allowed"]
+    assert coord.update_interval == timedelta(seconds=30)
+    assert provider.plan_reads == [SERVICE, _SECOND, SERVICE, SERVICE]
+    assert provider.qualification_reads == [SERVICE, _SECOND, SERVICE]  # Submission preflight only.
+    assert provider.discovery_reads == 2  # Setup and preflight, not readback.
+
+    # Stay pending longer than the old initial verification window.
+    for _ in range(6):
+        await advance_poll(31)
+    assert hass.states.get(switch).state == STATE_OFF
+    assert coord.update_interval == timedelta(seconds=60)
+    assert provider.plan_reads[4:] == [SERVICE] * 6
+    assert provider.qualification_reads == [SERVICE, _SECOND, SERVICE]
+    assert provider.discovery_reads == 2
+    assert hass.states.get(other).attributes == initial_other
+
+    provider.bodies[SERVICE] = fixture("away")
+    await advance_poll(61)
+    state = hass.states.get(switch)
+    assert state.state == STATE_ON and not state.attributes["plan_change_in_progress"]
+    assert state.attributes["plan_change_allowed"]
+    assert coord.changes.journal.attempt(SERVICE) is None
+    assert coord.update_interval == SCAN_INTERVAL
+    assert provider.qualification_reads == [SERVICE, _SECOND, SERVICE, SERVICE]
+    assert len(provider.submissions) == 1 and provider.opened == 1
+
+
+async def test_other_services_keep_their_routine_poll_during_a_long_pending_change(hass, provider, advance_poll):
+    provider.bodies[SERVICE] = fixture("pending-away")
+    entry = await setup_entry(hass)
+    provider.bodies[_SECOND] = fixture("away").replace(SERVICE.encode(), _SECOND.encode())
+    await advance_poll(1790)
+    assert provider.plan_reads == [SERVICE, _SECOND, SERVICE]
+    assert entry.runtime_data.update_interval.total_seconds() == pytest.approx(10, abs=1)
+    await advance_poll(11)
+    assert provider.plan_reads[-2:] == [SERVICE, _SECOND]
+    assert provider.qualification_reads == [_SECOND, _SECOND]
+    assert hass.states.get(entity_id(hass, "switch", _SECOND, "away_mode")).state == STATE_ON
+    assert entry.runtime_data.update_interval == timedelta(seconds=300)
+    assert not provider.submissions
+
+
+async def test_restart_discovers_pending_without_a_local_attempt(hass, provider, advance_poll):
+    provider.bodies[SERVICE] = fixture("pending-away")
+    entry = await setup_entry(hass, _CONTROL)
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    assert entry.runtime_data.update_interval == timedelta(seconds=30)
+    assert entry.runtime_data.changes.journal.attempt(SERVICE) is None
+    assert hass.states.get(switch).attributes["plan_change_reason"] == "provider_change_pending"
+    assert not provider.qualification_reads
+
+    provider.bodies[SERVICE] = fixture("away")
+    await advance_poll(31)
+    assert hass.states.get(switch).state == STATE_ON
+    assert entry.runtime_data.update_interval == SCAN_INTERVAL
+    assert not provider.submissions
+
+
+async def test_pending_recovers_from_transient_failure_and_obeys_retry_after(hass, provider, advance_poll):
+    provider.bodies[SERVICE] = fixture("pending-away")
+    entry = await setup_entry(hass, _CONTROL)
+    coord = entry.runtime_data
+    switch = entity_id(hass, "switch", SERVICE, "away_mode")
+    provider.context_failure = UnexpectedResponse("simulated transient read error")
+    await advance_poll(31)
+    assert hass.states.get(switch).state == STATE_UNAVAILABLE
+    assert coord.update_interval == timedelta(seconds=30)
+
+    provider.context_failure = RateLimited(150)
+    await advance_poll(31)
+    assert coord.update_interval.total_seconds() == pytest.approx(150, abs=1)
+    count = len(provider.plan_reads)
+    await coord.async_request_refresh()  # Cards cannot bypass the provider's pause.
+    await advance_poll(70)
+    assert len(provider.plan_reads) == count
+
+    provider.context_failure = None
+    provider.bodies[SERVICE] = fixture("away")
+    await advance_poll(81)
+    assert len(provider.plan_reads) == count + 1
+    assert hass.states.get(switch).state == STATE_ON
+    assert coord.update_interval == SCAN_INTERVAL
+    assert provider.opened == 1 and not provider.submissions
+
+
+async def test_standard_update_entity_refreshes_immediately_and_coalesces_tabs(hass, provider):
+    assert await async_setup_component(hass, "homeassistant", {})
+    await setup_entry(hass)
+    first = entity_id(hass, "switch", SERVICE, "away_mode")
+    second = entity_id(hass, "switch", _SECOND, "away_mode")
+    provider.bodies[SERVICE] = fixture("normal")
+    await asyncio.gather(*(hass.services.async_call(
+        "homeassistant", "update_entity", {"entity_id": switch}, blocking=True,
+    ) for switch in (first, second, first, second)))
+    assert hass.states.get(first).state == STATE_OFF
+    assert provider.plan_reads == [SERVICE, _SECOND] * 2
+    assert provider.discovery_reads == 2 and provider.opened == 1
+    assert not provider.submissions

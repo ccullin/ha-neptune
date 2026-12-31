@@ -13,6 +13,7 @@ from .exceptions import (
     AccessDenied,
     HTTPError,
     InvalidCredentials,
+    RateLimited,
     ReadError,
     ServiceUnavailable,
     SessionExpired,
@@ -46,6 +47,7 @@ class ControlSnapshot:
     context_verified: bool = False
     issue: str | None = None
     blocked_by: type[SignInRequired] | type[AccessDenied] | None = None
+    rate_limited: bool = False
 
 
 def _account_unique_id(portal: PortalSession, username: str) -> str:
@@ -63,7 +65,9 @@ def _portal_failure(exc: PortalAuthError) -> ReadError:
         if exc.stage in ("service_discovery", "plan_qualification") and exc.status == 401:
             return SignInRequired()
         return AccessDenied()
-    if exc.result in ("connection_failed", "rate_limited") or (exc.status is not None and exc.status >= 500):
+    if exc.result == "rate_limited":
+        return RateLimited()
+    if exc.result == "connection_failed" or (exc.status is not None and exc.status >= 500):
         return ServiceUnavailable()
     return UnexpectedResponse()
 
@@ -102,7 +106,9 @@ async def _read_account(portal: PortalSession, selected: Set[str] | None = None)
     except PortalAuthError as exc:
         raise _portal_failure(exc) from None
     except HTTPError as exc:
-        if exc.status in (408, 429) or exc.status >= 500:
+        if exc.status == 429:
+            raise RateLimited() from None
+        if exc.status == 408 or exc.status >= 500:
             raise ServiceUnavailable() from None
         raise
 
@@ -132,7 +138,9 @@ async def _qualify_services(portal: PortalSession, selected: tuple[str, ...]) ->
     except PortalAuthError as exc:
         raise _portal_failure(exc) from None
     except HTTPError as exc:
-        if exc.status in (408, 429) or exc.status >= 500:
+        if exc.status == 429:
+            raise RateLimited() from None
+        if exc.status == 408 or exc.status >= 500:
             raise ServiceUnavailable() from None
         raise
 
@@ -144,7 +152,9 @@ async def _plan_errors():
     except PortalAuthError as exc:
         raise _portal_failure(exc) from None
     except HTTPError as exc:
-        if exc.status in (408, 429) or exc.status >= 500:
+        if exc.status == 429:
+            raise RateLimited() from None
+        if exc.status == 408 or exc.status >= 500:
             raise ServiceUnavailable() from None
         raise
 
@@ -167,7 +177,12 @@ class NeptuneAccount:
     async def qualify(self, selected: tuple[str, ...]) -> dict[str, ServicePlanOptions]:
         return await self._manager.run(lambda portal: _qualify_services(portal, selected))
 
-    async def control_snapshot(self, service_id: str) -> ControlSnapshot:
+    @property
+    def rate_limit_remaining(self) -> float:
+        return self._manager.rate_limit_remaining
+
+    async def control_snapshot(self, service_id: str, *,
+                               qualify_when: Callable[[Subscription], bool] | None = None) -> ControlSnapshot:
         context: PlanContext | None = None
 
         async def read(portal: PortalSession) -> ControlSnapshot:
@@ -177,10 +192,12 @@ class NeptuneAccount:
                 subscription, context = await portal.plan_snapshot(service_id)
             if context is None:
                 return ControlSnapshot(subscription, issue="control context: unexpected_response")
+            if subscription.pending_change is not None or (qualify_when is not None and not qualify_when(subscription)):
+                return ControlSnapshot(subscription, context_verified=True)
             try:
                 async with _plan_errors():
                     options = await portal.qualify_context(context)
-            except (SignInRequired, AccessDenied):
+            except (SignInRequired, AccessDenied, RateLimited):
                 raise
             except ReadError as exc:
                 return ControlSnapshot(subscription, context_verified=True, issue=f"qualification: {exc.outcome.value}")
@@ -188,13 +205,18 @@ class NeptuneAccount:
 
         try:
             return await self._manager.run(read)
+        except RateLimited:
+            if context is None:
+                raise
+            return ControlSnapshot(context.subscription, context_verified=True, issue="qualification: rate limited",
+                                   rate_limited=True)
         except (SignInRequired, AccessDenied) as exc:
             if context is None:
                 raise
             # The manager has already blocked the session. Preserve only the
             # fresh subscription, not any authorization to keep polling or write.
-            return ControlSnapshot(context.subscription, issue=f"qualification: {exc.outcome.value}",
-                                   blocked_by=type(exc))
+            return ControlSnapshot(context.subscription, context_verified=True,
+                                   issue=f"qualification: {exc.outcome.value}", blocked_by=type(exc))
 
     @staticmethod
     async def _change_context(portal: PortalSession, service_id: str, *, discover: bool) -> PlanContext:

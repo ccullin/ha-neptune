@@ -111,10 +111,25 @@ class NeptuneAwayModeCard extends HTMLElement {
     this._render();
   }
 
+  connectedCallback() {
+    this._connected = true;
+    this._requestOnOpen();
+  }
+
+  disconnectedCallback() {
+    this._connected = false;
+    this._openedEntity = undefined;
+  }
+
   static getConfigElement() { return document.createElement(EDITOR); }
   static getStubConfig(hass) { return { entity: switchChoices(hass)[0]?.[0] ?? "" }; }
   getCardSize() { return 2; }
-  setConfig(config) { this._config = { ...config }; this._failed = false; this._render(); }
+  setConfig(config) {
+    this._config = { ...config };
+    this._failed = false;
+    this._render();
+    this._requestOnOpen();
+  }
   set hass(hass) {
     const id = this._config?.entity;
     const previous = this._hass?.states?.[id];
@@ -124,6 +139,17 @@ class NeptuneAwayModeCard extends HTMLElement {
     }
     this._hass = hass;
     this._render();
+    this._requestOnOpen();
+  }
+
+  _requestOnOpen() {
+    const id = this._config?.entity;
+    const state = this._hass?.states?.[id];
+    if (!this._connected || !switchId(id) || this._openedEntity === id || !this._hass?.callService || !state) return;
+    // HA hides integration attributes when the configured entity is unavailable.
+    if (state.attributes?.neptune_away_mode !== true && state.state !== "unavailable") return;
+    this._openedEntity = id;
+    Promise.resolve(this._hass.callService("homeassistant", "update_entity", { entity_id: id })).catch(() => {});
   }
 
   _view() {
