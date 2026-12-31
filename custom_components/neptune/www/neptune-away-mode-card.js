@@ -35,14 +35,13 @@ export function cardView(config, state, busy = false, failed = false) {
   const title = config?.name || (native && attributes.service_name) || attributes.friendly_name || "Neptune Away Mode";
   if (!known) {
     const missing = !config?.entity || (state && !native && (state.state === "on" || state.state === "off"));
-    return { title, on: null, enabled: false, summary: "",
+    return { title, on: null, enabled: false, summary: "", price: "",
       detail: missing ? "Select a Neptune Away Mode switch." : "Subscription state unavailable.", notice: "" };
   }
   const name = attributes.current_plan || "";
-  const speeds = Number.isFinite(attributes.download_mbps) && Number.isFinite(attributes.upload_mbps)
-    ? `${attributes.download_mbps}/${attributes.upload_mbps}` : "";
-  const cost = Number.isFinite(attributes.monthly_cost) ? `${MONEY.format(attributes.monthly_cost)}/month` : "";
-  const plan = [name, speeds && !name.includes(speeds) ? `${speeds} Mbps` : "", cost].filter(Boolean);
+  const cost = Number.isFinite(attributes.monthly_cost) ? `${MONEY.format(attributes.monthly_cost)}/mo` : "";
+  const summary = name ? `Active: ${name}` : "";
+  const price = cost ? `${name ? " · " : "Active: "}${cost}` : "";
   const on = state.state === "on";
   const reason = attributes.plan_change_reason;
   const progress = attributes.plan_change_in_progress === true;
@@ -54,15 +53,14 @@ export function cardView(config, state, busy = false, failed = false) {
     detail = "Change not confirmed";
     notice = "Check Neptune before trying again.";
   } else if (progress || busy) {
-    detail = attributes.pending_plan ? `Changing to ${attributes.pending_plan}` : "Changing plan";
-    notice = "Waiting for provider confirmation";
+    detail = attributes.pending_plan ? `Changing to ${attributes.pending_plan}…` : "Changing plan…";
   } else if (!enabled) {
     const date = displayDate(attributes.next_change_date);
-    detail = date ? `Next change available: ${date}`
+    detail = date ? `Next change: ${date}`
       : attributes.provider_restriction_reason || BLOCKERS[reason] || "Plan changes are not currently available.";
   }
   if (failed && enabled) notice = "Home Assistant did not confirm the action. Check Neptune or Home Assistant.";
-  return { title, on, enabled, summary: plan.length ? `Active: ${plan.join(" · ")}` : "", detail, notice };
+  return { title, on, enabled, summary, price, detail, notice };
 }
 
 export function switchChoices(hass, entries = []) {
@@ -87,13 +85,22 @@ class NeptuneAwayModeCard extends HTMLElement {
     const root = this.attachShadow({ mode: "open" });
     root.innerHTML = `
       <style>
-        ha-card { padding: 14px 16px; color: var(--primary-text-color); }
-        .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-        .details { min-width: 0; overflow-wrap: anywhere; }
-        #title { font-weight: 600; }
-        p { margin: 3px 0 0; font-size: .9em; color: var(--secondary-text-color); }
+        :host { display: block; container-type: inline-size; }
+        ha-card { padding: 10px 16px; color: var(--primary-text-color); }
+        .header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+        .details { min-width: 0; }
+        #title { font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+        .control { display: grid; flex: none; grid-template-rows: auto 26px; justify-items: center; gap: 4px; min-width: 64px; }
+        #toggle-label { font-size: .78em; font-weight: 500; line-height: 1.2; white-space: nowrap; }
+        p { margin: 0; color: var(--secondary-text-color); overflow-wrap: anywhere; }
+        .summary, #context { font-size: .9em; line-height: 1.4; }
+        .summary { margin-top: 2px; min-block-size: 1lh; }
+        #price { white-space: nowrap; }
+        @container (width < 300px) { #price { display: none; } }
+        #context { min-block-size: 1lh; margin-top: 4px; }
+        #context p:not([hidden]) + p { margin-top: 2px; }
         #detail { color: var(--primary-text-color); }
-        button { flex: 0 0 44px; height: 26px; padding: 3px; border: 0; border-radius: 16px;
+        button { width: 44px; height: 26px; padding: 3px; border: 0; border-radius: 16px;
           background: var(--switch-unchecked-track-color, var(--disabled-text-color)); cursor: pointer; }
         button[aria-checked="true"] { background: var(--switch-checked-track-color, var(--primary-color)); }
         button::after { display: block; content: ""; height: 20px; width: 20px; border-radius: 50%;
@@ -103,9 +110,14 @@ class NeptuneAwayModeCard extends HTMLElement {
         button:disabled { cursor: not-allowed; opacity: .55; }
         button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 3px; }
       </style>
-      <ha-card><div class="row"><div class="details"><div id="title"></div><p id="summary"></p></div>
-      <button type="button" id="toggle" role="switch" aria-label="Away Mode"></button></div>
-      <div aria-live="polite"><p id="detail"></p><p id="notice"></p></div></ha-card>`;
+      <ha-card>
+        <div class="header">
+          <div class="details"><div id="title"></div><p class="summary"><span id="summary"></span><wbr><span id="price"></span></p></div>
+          <div class="control"><span id="toggle-label">Away Mode</span>
+          <button type="button" id="toggle" role="switch" aria-labelledby="toggle-label"></button></div>
+        </div>
+        <div id="context" aria-live="polite"><p id="detail"></p><p id="notice"></p></div>
+      </ha-card>`;
     this._button = root.getElementById("toggle");
     this._button.addEventListener("click", () => this._toggle());
     this._render();
@@ -124,6 +136,7 @@ class NeptuneAwayModeCard extends HTMLElement {
   static getConfigElement() { return document.createElement(EDITOR); }
   static getStubConfig(hass) { return { entity: switchChoices(hass)[0]?.[0] ?? "" }; }
   getCardSize() { return 2; }
+  getGridOptions() { return { columns: 12, min_columns: 6, rows: "auto", min_rows: 2 }; }
   setConfig(config) {
     this._config = { ...config };
     this._failed = false;
@@ -158,7 +171,7 @@ class NeptuneAwayModeCard extends HTMLElement {
 
   _render() {
     const view = this._view();
-    for (const name of ["title", "summary", "detail", "notice"]) {
+    for (const name of ["title", "summary", "price", "detail", "notice"]) {
       const node = this.shadowRoot.getElementById(name);
       node.textContent = view[name];
       node.hidden = !view[name];

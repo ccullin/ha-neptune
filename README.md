@@ -1,6 +1,6 @@
 # Neptune Away Mode for Home Assistant
 
-Use Neptune Away Mode to reduce internet costs at a holiday home while keeping Home Assistant, cameras, and other equipment connected. **v0.3.1** provides one switch per selected Neptune service and a bundled dashboard card. It runs directly over Neptune’s HTTP portal; no external bridge or browser is required on the HA host.
+Use Neptune Away Mode to reduce internet costs at a holiday home while keeping Home Assistant, cameras, and other equipment connected. **v0.3.2** provides one switch per selected Neptune service and a bundled dashboard card. It runs directly over Neptune’s HTTP portal; no external bridge or browser is required on the HA host.
 
 **Live verification:** The owner activated Away Mode using native v0.3.0 and saw the confirmed plan, pending change, completion, and provider date in Home Assistant. Restoring the configured normal plan, automatic recovery of eligibility, and v0.3.1 polling and refresh timing still need live validation. The earlier 30 December restore used the legacy bridge.
 
@@ -25,7 +25,9 @@ entity: switch.your_neptune_away_mode
 name: Holiday home  # Optional
 ```
 
-The card shows the confirmed plan, speed and monthly cost, plus pending or restriction messages when relevant. Opening it or refreshing the browser asks HA for fresh status. Requests from multiple cards and tabs are grouped; the card does not poll the browser or contact Neptune itself. If the card is initially absent after installation or upgrade, refresh the browser or HA app.
+The confirmed plan sits below the service title, beside the fixed **Away Mode** label and toggle. The monthly price (`/mo`) is shown from 300 px of card width; narrower cards hide it to save a line. Price and speeds remain available as switch attributes. In a Sections dashboard, the card defaults to 12 columns and can be narrowed to 6. Leave **Fit to content** on to let the card grow for longer plan names and messages; it reserves one line for routine messages like `Changing to NBN 500/50…` or `Next change: 2 Jan 2027`. The display-name override only changes the service title. Opening the card or refreshing the browser asks HA for fresh status. Requests from multiple cards and tabs are grouped; the card does not poll the browser or contact Neptune itself. If the card is initially absent after installation or upgrade, refresh the browser or HA app.
+
+When Neptune reports the requested plan as pending, the switch action returns normally and the card shows progress with the toggle disabled. It does not show a separate pending error notification. Failed checks and unconfirmed submissions still report errors.
 
 Neptune controls eligibility. A provider-supplied next-change date is informational: the toggle stays blocked until Neptune actually clears the hold and the other checks pass. No plan change is queued or retried when eligibility returns.
 
@@ -44,7 +46,7 @@ Use `switch.turn_off` in a separate automation for when people return. Test both
 
 ## Upgrade from earlier betas
 
-- **0.3.0:** No configuration, device or switch ID changes. Refresh the browser/app to load the updated card.
+- **0.3.0 or 0.3.1:** No configuration, device or switch ID changes. Refresh the browser/app to load the updated card.
 - **0.2.0:** Credentials, service selections, preferred plans, device IDs, and native switch IDs are retained. The old native subscription sensors (including the duplicate Away Mode binary sensor) are removed. Replace their dashboard references with the bundled card or use the [switch attributes](docs/away-mode-control-design.md#switch-and-dashboard-contract) in automations. Existing bridge entities and bridge configuration are untouched; select the native switch explicitly rather than a similarly named bridge entity.
 - **0.1.0:** Credentials are retained, but the old monitoring sensors are retired. Open **Configure** and select services and preferred plans to get the new switches; no restore plan is inferred.
 

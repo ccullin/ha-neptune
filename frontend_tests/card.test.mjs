@@ -36,32 +36,39 @@ const normal = { state: "off", attributes: {
 } };
 const update = (attributes, state = normal.state) => ({ state, attributes: { ...normal.attributes, ...attributes } });
 
-test("renders confirmed normal and Away plans without redundant on/off text", () => {
+test("renders confirmed plans and compact prices without separate speed or on/off text", () => {
   const away = update({ current_plan: "Away Mode", monthly_cost: 44.50, download_mbps: 5, upload_mbps: 5 }, "on");
   assert.deepEqual(cardView(config, normal), { title: "Example Home", on: false, enabled: true,
-    summary: "Active: NBN 500/50 · $90/month", detail: "", notice: "" });
+    summary: "Active: NBN 500/50", price: " · $90/mo", detail: "", notice: "" });
   const view = cardView({ ...config, name: "My place" }, away);
   assert.equal(view.title, "My place");
-  assert.equal(view.summary, "Active: Away Mode · 5/5 Mbps · $44.50/month");
+  assert.equal(view.summary, "Active: Away Mode");
+  assert.equal(view.price, " · $44.50/mo");
+  assert.equal(cardView(config, update({ current_plan: "Home Standard" })).summary, "Active: Home Standard");
+  assert.equal(cardView(config, update({ monthly_cost: null })).price, "");
+  assert.equal(cardView(config, update({ current_plan: null })).price, "Active: $90/mo");
   assert.equal(view.on, true);
   assert.equal(view.enabled, true);
 });
 
-test("shows pending target while retaining the confirmed position and disabling the toggle", () => {
+test("shows one pending message while retaining the confirmed position and disabling the toggle", () => {
   const pending = update({ current_plan: "Away Mode", pending_plan: "NBN 500/50", plan_change_in_progress: true,
     plan_change_reason: "provider_change_pending", plan_change_allowed: false }, "on");
   const view = cardView(config, pending);
   assert.equal(view.on, true);
   assert.equal(view.enabled, false);
-  assert.equal(view.detail, "Changing to NBN 500/50");
-  assert.equal(view.notice, "Waiting for provider confirmation");
+  assert.equal(view.summary, "Active: Away Mode");
+  assert.equal(view.price, " · $90/mo");
+  assert.equal(view.detail, "Changing to NBN 500/50…");
+  assert.equal(view.notice, "");
+  assert.equal(cardView(config, normal, true).detail, "Changing plan…");
 });
 
 test("renders restriction dates without time arithmetic and uses the original message as fallback", () => {
   const provider = { plan_change_allowed: false, plan_change_reason: "provider_plan_hold",
     provider_restriction_reason: "Provider change temporarily suspended." };
-  const dated = cardView(config, update({ ...provider, next_change_date: "2026-12-31" }));
-  assert.equal(dated.detail, "Next change available: 31 Dec 2026");
+  const dated = cardView(config, update({ ...provider, next_change_date: "2027-01-02" }));
+  assert.equal(dated.detail, "Next change: 2 Jan 2027");
   assert.equal(dated.enabled, false);
   assert.equal(dated.on, false);
   assert.equal(cardView(config, update(provider)).detail, provider.provider_restriction_reason);
@@ -75,13 +82,56 @@ test("distinguishes unresolved, qualification failure, genuine unavailability an
   assert.equal(uncertain.enabled, false);
   const qualification = cardView(config, update({ plan_change_reason: "data_unavailable", plan_change_allowed: false }));
   assert.match(qualification.detail, /eligibility/);
-  assert.equal(qualification.summary, "Active: NBN 500/50 · $90/month");
+  assert.equal(qualification.summary, "Active: NBN 500/50");
+  assert.equal(qualification.price, " · $90/mo");
   const unavailable = cardView(config, { state: "unavailable", attributes: {} });
   assert.equal(unavailable.on, null);
   assert.equal(unavailable.detail, "Subscription state unavailable.");
   const foreign = cardView(config, { state: "off", attributes: { plan_change_allowed: true } });
   assert.equal(foreign.enabled, false);
   assert.match(foreign.detail, /Select a Neptune/);
+});
+
+test("keeps a fixed, visible Away Mode label above the toggle in every state", () => {
+  const Card = custom.get("neptune-away-mode-card");
+  const card = new Card();
+  card.setConfig({ ...config, name: "Holiday home" });
+  const markup = card.shadowRoot.innerHTML;
+  assert.match(markup, /<div class="control"><span id="toggle-label">Away Mode<\/span>\s*<button [^>]*role="switch" aria-labelledby="toggle-label">/);
+  assert.match(markup, /<div class="header">\s*<div class="details"><div id="title"><\/div><p class="summary"><span id="summary"><\/span><wbr><span id="price"><\/span><\/p><\/div>\s*<div class="control">/);
+  assert.match(markup, /<\/button><\/div>\s*<\/div>\s*<div id="context" aria-live="polite">/);
+
+  for (const state of [
+    normal,
+    update({ current_plan: "Away Mode" }, "on"),
+    update({ plan_change_in_progress: true, plan_change_reason: "provider_change_pending", plan_change_allowed: false }),
+    update({ plan_change_reason: "provider_plan_hold", plan_change_allowed: false, next_change_date: "2026-12-31" }),
+    { state: "unavailable", attributes: {} },
+  ]) {
+    card.hass = { states: { [entity]: state } };
+    assert.equal(card.shadowRoot.innerHTML, markup);
+    assert.equal(card.shadowRoot.getElementById("title").textContent, "Holiday home");
+    assert.equal(card._button.hidden, state.state === "unavailable");
+    assert.equal(card._button.disabled, state.attributes.plan_change_allowed !== true);
+    assert.equal(card._button.props.get("aria-checked"), String(state.state === "on"));
+    assert.equal(card.shadowRoot.getElementById("detail").hidden, state.attributes.plan_change_allowed === true);
+    assert.equal(card.shadowRoot.getElementById("notice").hidden, true);
+    const summary = card.shadowRoot.getElementById("summary");
+    const price = card.shadowRoot.getElementById("price");
+    assert.equal(summary.hidden, state.state === "unavailable");
+    assert.equal(price.hidden, state.state === "unavailable");
+    if (state.state === "off") {
+      assert.equal(summary.textContent, "Active: NBN 500/50");
+      assert.equal(price.textContent, " · $90/mo");
+    }
+  }
+});
+
+test("advertises resizable Sections width with content-fit height and retains masonry sizing", () => {
+  const Card = custom.get("neptune-away-mode-card");
+  const card = new Card();
+  assert.deepEqual(card.getGridOptions(), { columns: 12, min_columns: 6, rows: "auto", min_rows: 2 });
+  assert.equal(card.getCardSize(), 2);
 });
 
 test("dispatches one standard HA switch action for the configured entity without optimistic state", async () => {

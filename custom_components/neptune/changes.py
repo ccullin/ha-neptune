@@ -268,7 +268,7 @@ class AwayModeChanges:
                 self._notify()
 
     async def change(self, service_id: str, away: bool) -> bool:
-        """Return True for a submitted and confirmed change, False for a no-op."""
+        """Return True after readback verifies a matching pending or completed change, False for a no-op."""
         async with self._service_operation(service_id):
             try:
                 return await self._change(service_id, away)
@@ -368,9 +368,10 @@ class AwayModeChanges:
             raise ChangeBlocked(Reason.UNCONFIRMED, readback_done=True) from None
         if self.stopped or sub is None or sub.service_id != service_id:
             raise ChangeBlocked(Reason.UNCONFIRMED, readback_done=True)
-        if not confirmed(sub, target):
-            change = sub.pending_change
-            pending = change is not None and (change.plan.neptune_id == target if change.plan is not None
-                                              else change.reported_plan_id == target)
-            raise ChangeBlocked(Reason.PENDING if pending else Reason.UNCONFIRMED, readback_done=True)
-        await self.journal.replace(service_id, reserved, None)
+        if confirmed(sub, target):
+            await self.journal.replace(service_id, reserved, None)
+            return
+        change = sub.pending_change
+        if change is not None and (change.plan.neptune_id if change.plan is not None else change.reported_plan_id) == target:
+            return  # Matching pending readback is routine; keep the reservation until completion.
+        raise ChangeBlocked(Reason.UNCONFIRMED, readback_done=True)

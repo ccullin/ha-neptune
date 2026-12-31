@@ -126,9 +126,9 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
         }})
         with self.scenario(reads(plan_page("away")) + [Reply(202), data(plan_page("pending-restore")),
                            data(still_pending), data(plan_page("custom-normal"))]) as (ctrl, http, _):
-            with self.assertRaisesRegex(ChangeBlocked, Reason.PENDING):
-                await ctrl.change(SERVICE, False)
+            self.assertTrue(await ctrl.change(SERVICE, False))
             record = ctrl.journal.attempt(SERVICE)
+            self.assertEqual(record.unresolved_target, _TARGET)
             still_pending = await ctrl.account.read_change_subscription(SERVICE)
             await ctrl.journal.reconcile(still_pending, record)
             self.assertIs(ctrl.journal.attempt(SERVICE), record)
@@ -261,7 +261,6 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
             (Reply(422), [data(plan_page())], Reason.UNCONFIRMED),
             (Reply(429), [], Reason.RATE_LIMITED),
             (Reply(200), [data(plan_page("pending-restore"))], Reason.UNCONFIRMED),
-            (Reply(200), [data(plan_page("pending-away"))], Reason.PENDING),
         ):
             with self.scenario(reads(plan_page()) + [response, *observed]) as (ctrl, http, _):
                 with self.assertRaisesRegex(ChangeBlocked, reason.value):
@@ -269,6 +268,24 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(http.posts), 1)
                 self.assertEqual(ctrl.journal.attempt(SERVICE).unresolved_target, AWAY_PLAN_ID)
                 self.assertEqual(len(http.calls), len(http.sequence))
+
+    async def test_matching_pending_returns_normally_without_releasing_the_reservation(self):
+        for page in ("pending-away", "pending-partial"):
+            with self.subTest(page=page):
+                pending = plan_page(page)
+                sequence = reads(plan_page()) + [Reply(200), data(pending)] + reads(pending, None)
+                with self.scenario(sequence) as (ctrl, http, store):
+                    self.assertTrue(await ctrl.change(SERVICE, True))
+                    reserved = ctrl.journal.attempt(SERVICE)
+                    self.assertEqual(reserved.unresolved_target, AWAY_PLAN_ID)
+                    reopened = ChangeJournal(store)
+                    await reopened.load()
+                    self.assertEqual(reopened.attempt(SERVICE), reserved)
+                    with self.assertRaisesRegex(ChangeBlocked, Reason.PENDING):
+                        await ctrl.change(SERVICE, True)
+                    self.assertEqual(len(http.posts), 1)
+                    self.assertIs(ctrl.journal.attempt(SERVICE), reserved)
+                    self.assertEqual(len(http.calls), len(http.sequence))
 
     async def test_retry_after_blocks_reads_and_explicit_actions_on_the_existing_session(self):
         sequence = reads(plan_page()) + [Reply(429, {"Retry-After": "240"}), data(plan_page("away"))]

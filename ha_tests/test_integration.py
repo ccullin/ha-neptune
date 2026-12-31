@@ -631,12 +631,12 @@ async def test_async_pending_keeps_switch_off_then_poll_reconciles_after_reload(
     provider.on_submit = submit
     entry = await setup_entry(hass, _CONTROL)
     switch = entity_id(hass, "switch", SERVICE, "away_mode")
-    with pytest.raises(HomeAssistantError) as error:
-        await switch_action(hass, switch, "turn_on")
-    assert error.value.translation_key == "provider_change_pending"
+    await switch_action(hass, switch, "turn_on")  # Matching pending readback is not a service error.
     pending = hass.states.get(switch)
     assert pending.state == STATE_OFF
     assert pending.attributes["plan_change_in_progress"]
+    assert not pending.attributes["plan_change_allowed"]
+    assert pending.attributes["plan_change_reason"] == "provider_change_pending"
     assert pending.attributes["pending_plan"] == "Away Mode"
     assert pending.attributes["current_plan"] == "NBN 500/50"
     assert pending.attributes["next_change_at"] is None
@@ -644,6 +644,11 @@ async def test_async_pending_keeps_switch_off_then_poll_reconciles_after_reload(
     await hass.async_block_till_done()
     assert hass.states.get(switch).state == STATE_OFF
     assert hass.states.get(switch).attributes["plan_change_in_progress"]
+    assert entry.runtime_data.changes.journal.attempt(SERVICE).unresolved_target == AWAY_PLAN_ID
+    with pytest.raises(HomeAssistantError) as error:
+        await switch_action(hass, switch, "turn_on")
+    assert error.value.translation_key == "provider_change_pending"
+    assert len(provider.submissions) == 1
 
     provider.bodies[SERVICE] = fixture("away")
     await entry.runtime_data.async_refresh()
@@ -799,9 +804,7 @@ async def test_adaptive_poll_publishes_late_completion_for_only_watched_service(
         return Submission.UNVERIFIED
 
     provider.on_submit = send
-    with pytest.raises(HomeAssistantError) as error:
-        await switch_action(hass, switch, "turn_on")
-    assert error.value.translation_key == "provider_change_pending"
+    await switch_action(hass, switch, "turn_on")
     state = hass.states.get(switch)
     assert state.state == STATE_OFF and state.attributes["pending_plan"] == "Away Mode"
     assert not state.attributes["plan_change_allowed"]
